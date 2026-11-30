@@ -168,7 +168,7 @@ def _live_checks(
         else "Live control is enabled but Final Cut Pro is unavailable or not running"
     )
     trusted = _accessibility_trusted()
-    if trusted is True:
+    if trusted:
         accessibility = DoctorCheck(
             id="accessibility",
             status="pass",

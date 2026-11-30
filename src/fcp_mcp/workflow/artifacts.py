@@ -1087,9 +1087,9 @@ class ArtifactStore:
         replaced = False
         published_owned = False
         process_locked = False
-        try:
-            import fcntl
+        import fcntl
 
+        try:
             fcntl.flock(run_fd, fcntl.LOCK_EX)
             process_locked = True
             self._enforce_aggregate(
@@ -1343,9 +1343,9 @@ class ArtifactStore:
         run_fd: int | None = None
         artifact_fd: int | None = None
         process_locked = False
-        try:
-            import fcntl
+        import fcntl
 
+        try:
             root_fd, artifacts_fd, run_fd = self._open_posix_run(run_id, create=False)
             fcntl.flock(run_fd, fcntl.LOCK_SH)
             process_locked = True

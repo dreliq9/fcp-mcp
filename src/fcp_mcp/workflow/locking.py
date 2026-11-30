@@ -222,7 +222,7 @@ class DestinationLock:
                 "destination lock release failed",
             ) from error
         finally:
-            primary = sys.exc_info()[1]
+            primary: BaseException | None = sys.exc_info()[1]
             if directory >= 0:
                 try:
                     os.close(directory)
