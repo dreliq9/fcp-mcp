@@ -47,6 +47,9 @@ fcp-mcp/
 │   ├── observability.py         # text/JSON transaction events
 │   ├── server.py                # MCP v2 entry and profile-selected handlers
 │   ├── tool_metadata.py         # MCP safety annotation presets
+│   ├── motion/
+│   │   ├── library.py           # Motion template discovery and FCPXML uids
+│   │   └── ozml.py              # read-only Motion template parameter inspection
 │   ├── automation/
 │   │   └── osascript.py         # argv-isolated AppleScript/JXA runner
 │   ├── security/
@@ -59,6 +62,10 @@ fcp-mcp/
 │   │   ├── analysis.py          # pacing, flash frames, gaps, duplicates
 │   │   ├── validator.py         # DTD-style structural validation
 │   │   ├── generator.py         # programmatic project/timeline creation
+│   │   ├── composition.py       # transforms, filters, connected clips, keyframes
+│   │   ├── compose_ops.py       # shared parse/apply of composition ops (single + batch)
+│   │   ├── captions.py          # SRT/WebVTT parsing, re-chunking, native <caption> output
+│   │   ├── cut_list.py          # editable projects from source media + cut list (ffprobe)
 │   │   ├── puppet.py            # character puppet system
 │   │   ├── diff.py              # timeline A/B comparison
 │   │   └── transaction.py       # validated atomic FCPXML commits
@@ -70,6 +77,7 @@ fcp-mcp/
 │   └── utils/
 │       ├── atomic_write.py       # backup, replace, rollback
 │       ├── safe_xml.py          # defusedxml hardening
+│       ├── apps.py              # find Final Cut Pro/Motion/Compressor by bundle id
 │       └── paths.py             # trusted system path helpers
 ├── tests/                       # complete unit + contract suite
 ├── scripts/                     # docs, coverage, and wheel gates
@@ -180,30 +188,30 @@ reviewable.
 
 | Profile | Tools | Prompts | Resources | Purpose |
 |---|---:|---:|---:|---|
-| `inspect` | 30 | 2 | 0 | Offline inspection and diagnostics |
-| `workflow` (default) | 34 | 3 | 3 | Reviewable transactional FCPXML edits |
-| `edit` | 76 | 5 | 3 | Direct offline mutation, import preparation, and workflows |
-| `full` | 97 | 5 | 3 | All offline tools and opt-in live FCP, media, and Compressor tools |
+| `inspect` | 32 | 2 | 0 | Offline inspection and diagnostics |
+| `workflow` (default) | 36 | 3 | 3 | Reviewable transactional FCPXML edits |
+| `edit` | 92 | 5 | 3 | Direct offline mutation, import preparation, and workflows |
+| `full` | 113 | 5 | 3 | All offline tools and opt-in live FCP, media, and Compressor tools |
 
-The 97 tools include the `youtube-mcp.materialized-clip-plan/v1` provenance
+The 113 tools include the `youtube-mcp.materialized-clip-plan/v1` provenance
 adapter, `fcpxml_generate_from_clip_plan`, in `edit` and `full` only. Live FCP
 control remains independently disabled unless `FCP_MCP_ENABLE_LIVE_CONTROL=1`;
 choosing `full` does not grant that authority.
 
-## Available Tools (97 in `full`)
+## Available Tools (113 in `full`)
 
-The full catalog combines 96 domain tools across 14 functional categories with
+The full catalog combines 112 domain tools across 14 functional categories with
 `fcp_doctor`.
 
 | Category | Count | What it does |
 |---|---:|---|
 | **inspect** | 8 | Parse, list clips/markers/effects/roles, analyze pacing, timeline stats, A/B diff |
 | **qc** | 10 | Flash frames, gaps, duplicates, media links, frame rates, audio levels, safe zones, duration, structural validation, aggregate QC report |
-| **edit** | 12 | Markers, keywords, titles, audio, transitions, trim, split, delete, reorder, speed, role assign, reformat |
+| **edit** | 25 | Markers, keywords, titles, audio, transitions (including any Motion transition template), trim, split, delete, reorder, speed, role assign, reformat, plus composition: clip transforms, video effects, connected titles/generators, transform keyframes, connected B-roll/stills/audio, volume (with ducking keyframes), crop, opacity/blend, effect-parameter keyframes, native captions (iTT/SRT), and a one-commit batch of composition operations |
 | **heal** | 3 | Fix flash frames, fill gaps, remove silence |
 | **batch** | 4 | Markers, rename, role assign, apply transition across many clips |
-| **generate** | 5 | New project/timeline, rough cuts, montages, and provenance-preserving clip-plan FCPXML |
-| **templates** | 3 | List and save FCPXML templates; `fcpxml_apply_template` remains `unsupported_contract` in v0.3.0 |
+| **generate** | 6 | New project/timeline, rough cuts, montages, provenance-preserving clip-plan FCPXML, and editable projects from source recordings plus a cut list (any frame size, including 9:16) |
+| **templates** | 5 | List and save FCPXML templates; search installed Motion templates and inspect their published parameters; `fcpxml_apply_template` remains `unsupported_contract` in v0.3.0 |
 | **io** | 5 | Import SRT/EDL, export EDL + DaVinci Resolve XML + Premiere FCP7 XMEML |
 | **live** | 20 | AppleScript-backed library/events/projects, playback, menu/keyboard, share, and discovery |
 | **import bridge** | 3 | Validated destination-bound XML preparation, one approved native request, and metadata reconciliation |
@@ -327,10 +335,19 @@ contains Apple's documented `import-options` library URL. Media is copied into
 private snapshots within `FCP_MCP_WORKFLOW_MAX_ARTIFACT_BYTES` (aggregate staged
 media plus staged XML; default 268,435,456 bytes / 256 MiB per preparation),
 and Final Cut is asked to copy assets into its library. Warnings remain visible.
-Conflicting embedded destinations are rejected. Factory Motion template UIDs and
-matching installed factory locators are supported; external Motion templates and
-locator resources are rejected. Media bookmarks are removed in favor of the
-reviewed snapshot URLs.
+Conflicting embedded destinations are rejected. Motion template uids must name
+an installed template: built-in `.../` uids are resolved against every built-in
+template root of the installed Final Cut Pro, and user `~/` uids against
+`~/Movies/Motion Templates.localized` (titles, effects, transitions and
+generators). Missing templates are listed and the preparation is refused;
+`FxPlug:<UUID>` and native effect uids pass through. Locator resources are
+rejected. Media bookmarks are removed in favor of the reviewed snapshot URLs.
+
+Final Cut Pro is found by bundle id (`com.apple.FinalCut`, `com.apple.FinalCutApp`,
+`com.apple.FinalCutTrial`) in `/Applications` or `~/Applications`, so any edition
+works. Every AppleScript/JXA call addresses it with `application id`, runs under
+a timeout, and reports a missing Automation or Accessibility permission by name
+instead of hanging.
 
 Dispatch uses a separate sealed copy of the reviewed XML, with pinned identities
 and hashes for every staged file. The bridge checks these after native preflight.

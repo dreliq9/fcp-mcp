@@ -8,15 +8,32 @@ import pytest
 from fcp_mcp.config import RuntimeConfig
 from fcp_mcp.contracts import ErrorCode, FCPMCPError
 from fcp_mcp.fcp_control import import_bridge as bridge
+from fcp_mcp.motion import library as motion_library
 from fcp_mcp.profiles import ApprovalMode
+from fcp_mcp.utils.apps import find_final_cut_pro
 from fcp_mcp.workflow.artifacts import ArtifactKind
 
 # Most bridge paths validate candidates against the Apple DTD and factory Motion
 # templates shipped inside Final Cut Pro. GitHub macOS runners do not have it.
+BASIC_TITLE_UID = (
+    ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"
+)
+
+
+def _installed_basic_title() -> Path | None:
+    if find_final_cut_pro() is None:
+        return None
+    resolved = motion_library.resolve_template(
+        BASIC_TITLE_UID, motion_library.builtin_template_roots()
+    )
+    return resolved[1] if resolved else None
+
+
 REQUIRES_INSTALLED_FCP = pytest.mark.skipif(
-    not (bridge.FCP_RESOURCES / "FCPXMLv1_11.dtd").is_file()
-    or not bridge.MOTION_TEMPLATES.is_dir(),
-    reason="requires Final Cut Pro at /Applications/Final Cut Pro.app (Apple DTD, Motion templates)",
+    find_final_cut_pro() is None
+    or not (bridge.interchange_resources() / "FCPXMLv1_11.dtd").is_file()
+    or _installed_basic_title() is None,
+    reason="requires an installed Final Cut Pro (Apple DTD, built-in Motion templates)",
 )
 
 
@@ -310,8 +327,8 @@ def test_public_path_policy_cannot_modify_retained_staging(setup):
     ],
 )
 def test_motion_effect_locator_policy(setup, mode):
-    uid = ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"
-    factory = bridge.MOTION_TEMPLATES / uid[4:]
+    uid = BASIC_TITLE_UID
+    factory = _installed_basic_title() or Path("/missing/Basic Title.moti")
     src = factory.as_uri()
     if mode == "external":
         uid, src = "Custom", "file:///outside/policy/Test.moti"
@@ -917,7 +934,11 @@ def test_effect_policy_checks_trusted_factory_containment(setup, monkeypatch, mo
     effect = ET.Element("effect", {"id": "r3", "name": "Fixture", "uid": "FFGaussianBlur"})
     if mode == "factory_escape":
         (factory / "linked.moti").symlink_to(outside)
-        monkeypatch.setattr(bridge, "MOTION_TEMPLATES", factory)
+        monkeypatch.setattr(
+            bridge,
+            "template_roots",
+            lambda: [motion_library.TemplateRoot("built-in", factory, "factory")],
+        )
         effect.set("uid", ".../linked.moti")
     elif mode == "scoped_external":
         effect.set("src", outside.as_uri())

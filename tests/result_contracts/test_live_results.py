@@ -26,6 +26,14 @@ from fcp_mcp.result_models.live import (
     VerificationStatus,
 )
 from fcp_mcp.security.paths import PathPolicy
+from fcp_mcp.utils.apps import InstalledApp
+
+FCP_EDITION = InstalledApp(
+    path=Path("/Applications/Final Cut Pro Creator Studio.app"),
+    bundle_id="com.apple.FinalCutApp",
+    executable="Final Cut Pro",
+    version="13.0",
+)
 
 EXPECTED_LIVE_RESULT_MODELS = {
     "fcp_is_running": "FCPRunningResult",
@@ -237,15 +245,27 @@ def test_running_probe_retains_exact_json_text_and_process_observation(
         ),
     )
 
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: FCP_EDITION)
     outcome = server.fcp_is_running()
 
     assert str(outcome) == json.dumps({"running": state == "true"})
     assert outcome.structured.running is (state == "true")
-    assert outcome.structured.observation_method == "system_events_process_list"
+    assert outcome.structured.observation_method == "application_running_state"
+
+
+def test_running_probe_without_final_cut_installed_is_false(monkeypatch):
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: None)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("no probe without an installed app")
+
+    monkeypatch.setattr(server.subprocess, "run", fail)
+    assert server.fcp_is_running().structured.running is False
 
 
 @pytest.mark.parametrize("stdout", ["1", "yes", "", "null"])
 def test_running_probe_rejects_non_boolean_observation(monkeypatch, stdout):
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: FCP_EDITION)
     monkeypatch.setattr(
         server.subprocess,
         "run",
@@ -461,6 +481,7 @@ def test_open_and_import_preserve_resolved_request_and_unverified_status(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(server.subprocess, "run", runner)
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: FCP_EDITION)
 
     opened = server.fcp_open_library(str(library))
     imported = server.fcp_import_xml(str(fcpxml))
@@ -468,7 +489,7 @@ def test_open_and_import_preserve_resolved_request_and_unverified_status(
     assert commands == [
         (["open", str(library.resolve())], {"check": True, "timeout": 10}),
         (
-            ["open", "-a", "Final Cut Pro", str(fcpxml.resolve())],
+            ["open", "-b", "com.apple.FinalCutApp", str(fcpxml.resolve())],
             {"check": True, "timeout": 10},
         ),
     ]

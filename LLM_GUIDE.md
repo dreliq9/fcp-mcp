@@ -2,7 +2,7 @@
 
 MCP server giving you (Claude) professional-grade Final Cut Pro editing
 via FCPXML + AppleScript + ffprobe. The default `workflow` profile exposes
-34 tools, three prompts, and three workflow resources; `full` exposes 97
+36 tools, three prompts, and three workflow resources; `full` exposes 113
 tools across 14 categories and five prompts.
 Modified FCPXMLs are written alongside their input with a `_modified`
 suffix unless `output_path` is specified.
@@ -12,8 +12,12 @@ suffix unless `output_path` is specified.
 The import bridge snapshots media within `FCP_MCP_WORKFLOW_MAX_ARTIFACT_BYTES`
 (default 256 MiB per preparation, aggregate staged media plus staged XML), retaining sealed
 XML/media for asynchronous app reads, and asks Final Cut to copy assets. Review the
-rewritten snapshot URLs. External Motion templates/locator resources are unsupported;
-installed factory UIDs remain supported. Read-only staging assumes a trusted OS user.
+rewritten snapshot URLs. Motion template uids (built-in `.../` and user `~/`) must be
+installed or preparation is refused with the missing list; locator resources are
+unsupported. Raise `FCP_MCP_WORKFLOW_MAX_ARTIFACT_BYTES` for large media. Read-only
+staging assumes a trusted OS user. A `permission_denied` error names the macOS
+permission (Automation or Accessibility) the user must grant; a timeout usually
+means a permission prompt is waiting.
 
 Retain the whole private `FCP_MCP_STATE_DIR/import-bridge` tree, including plans,
 snapshots and dispatch records, across request/reconciliation and evidence/recovery
@@ -228,6 +232,56 @@ Multi-scene generation likewise takes serialized rig and scene arrays:
 
 For custom keyframe control, provide serialized rigs and animations to
 `puppet_animate`.
+
+## Composition (transforms, effects, connected clips)
+
+`fcpxml_set_clip_transform`, `fcpxml_add_video_effect`,
+`fcpxml_add_connected_title`, `fcpxml_add_connected_generator`, and
+`fcpxml_add_transform_keyframes` (`edit`/`full`) build layered compositions
+such as a 9:16 split screen (see WORKFLOWS.md recipe 9).
+
+- Position and anchor are percentages of the frame **height** from the
+  centre; positive y is up. Scale is a multiplier; rotation is degrees.
+- `timeline_offset` uses primary-storyline offsets (sequence time, including
+  `tcStart`). The written connected offset is parent-local:
+  `parent.start + (timeline_offset - parent.offset)`.
+- Keyframe times are clip-local: the clip's first frame is its `start`.
+- For many edits use `fcpxml_compose_batch`: an ordered `operations_json`
+  array of `{"op": "<kind>", ...same arguments as the single tool}` applied
+  to one document and committed once (all-or-nothing by default; up to 5000
+  operations / 8 MiB).
+- Captions: `fcpxml_add_captions` writes native `<caption>` elements (iTT by
+  default, with `placement`; or SRT) from an `.srt`/`.vtt` file or inline cues,
+  anchored to the storyline clip under each cue. Cue times are relative to the
+  sequence start. `max_words`/`max_chars` re-chunk at word boundaries with
+  time shared by character count. `fcpxml_import_srt` makes title clips
+  instead; prefer the caption tool for subtitles.
+- Media and mix: `fcpxml_add_connected_clip` connects video/stills/audio
+  (negative lane for music and effects); `fcpxml_set_clip_volume` sets dB and
+  optional ducking keyframes; `fcpxml_set_clip_crop`, `fcpxml_set_clip_blend`
+  and `fcpxml_add_effect_param_keyframes` (keys from
+  `fcp_inspect_motion_template`) complete the look. All are batch ops too.
+- From raw recordings: `fcpxml_create_from_cut_list` turns
+  `{"sources": {...}, "ranges": [{"source", "start", "end", ...}]}` into one
+  storyline clip per range referencing the original media (editable in Final
+  Cut), with ffprobe-derived frame rate, timecode start and display rotation,
+  `gain_db`, `note`, and `video_source` (picture from a second source).
+- Effect, title, and generator uids are copied verbatim from a Final Cut
+  export; resources are reused by exact uid. Use `occurrence` /
+  `anchor_occurrence` when clip names repeat.
+
+## Motion templates
+
+- `fcp_search_motion_templates` / `fcp_list_motion_templates` return each
+  template's FCPXML `uid`: `.../<path>` for Final Cut built-ins and
+  `~/<path below Motion Templates.localized>` for user templates. Search is
+  capped; the list tool returns everything (over a thousand records with
+  built-ins).
+- `fcp_inspect_motion_template` returns published parameters with their
+  FCPXML `key` (`9999/<object ids>/<channel ids>`). Pass them to
+  `params_json` as `{"<key>": {"name": "<name>", "value": "<value>"}}`.
+- `fcpxml_add_transition_template` applies any transition uid; see
+  WORKFLOWS.md recipe 10.
 
 ## Media analysis (ffprobe + ffmpeg)
 

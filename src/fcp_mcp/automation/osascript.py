@@ -8,6 +8,7 @@ from typing import Literal
 
 from fcp_mcp.config import RuntimeConfig
 from fcp_mcp.contracts import ErrorCode, FCPMCPError
+from fcp_mcp.utils.apps import FINAL_CUT_PRO_BUNDLE_IDS, InstalledApp, find_final_cut_pro
 
 _MODIFIER_ALIASES = {
     "cmd": "command",
@@ -26,8 +27,18 @@ _SPECIAL_KEYS = frozenset(
 
 @dataclass(frozen=True)
 class OsaProgram:
+    """An osascript program.
+
+    ``targets_final_cut`` programs receive the discovered Final Cut Pro bundle
+    id as their first argument (``item 1 of argv`` / ``argv[0]``) and address
+    the app with ``application id``. ``ui_scripting`` programs drive System
+    Events and therefore need Accessibility permission as well as Automation.
+    """
+
     language: Literal["AppleScript", "JavaScript"]
     source: str
+    targets_final_cut: bool = False
+    ui_scripting: bool = False
 
     def __post_init__(self) -> None:
         if self.language not in {"AppleScript", "JavaScript"}:
@@ -39,9 +50,10 @@ class OsaProgram:
 
 FCP_LIBRARIES = OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const fcp = Application("Final Cut Pro");
+    const fcp = Application(argv[0]);
     const libraries = fcp.libraries();
     const result = [];
     for (let index = 0; index < libraries.length; index++) {
@@ -58,10 +70,11 @@ function run(argv) {
 
 FCP_EVENTS = OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const libraryName = argv.length ? argv[0] : "";
-    const fcp = Application("Final Cut Pro");
+    const libraryName = argv.length > 1 ? argv[1] : "";
+    const fcp = Application(argv[0]);
     const libraries = fcp.libraries();
     const result = [];
     for (let libraryIndex = 0; libraryIndex < libraries.length; libraryIndex++) {
@@ -84,10 +97,11 @@ function run(argv) {
 
 FCP_PROJECTS = OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const eventName = argv.length ? argv[0] : "";
-    const fcp = Application("Final Cut Pro");
+    const eventName = argv.length > 1 ? argv[1] : "";
+    const fcp = Application(argv[0]);
     const libraries = fcp.libraries();
     const result = [];
     for (let libraryIndex = 0; libraryIndex < libraries.length; libraryIndex++) {
@@ -119,9 +133,10 @@ function run(argv) {
 
 FCP_TIMELINE_INFO = OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const fcp = Application("Final Cut Pro");
+    const fcp = Application(argv[0]);
     const libraries = fcp.libraries();
     if (libraries.length === 0) {
         return JSON.stringify({error: "No libraries open"});
@@ -156,9 +171,10 @@ function run(argv) {
 
 FCP_APP_STATE = OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const fcp = Application("Final Cut Pro");
+    const fcp = Application(argv[0]);
     return JSON.stringify({
         name: fcp.name(),
         version: fcp.version(),
@@ -171,12 +187,15 @@ function run(argv) {
 
 FCP_EXPORT_XML = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    tell application id appID to activate
     delay 0.5
     tell application "System Events"
-        tell process "Final Cut Pro"
+        tell (first application process whose bundle identifier is appID)
             click menu item "Export XML..." of menu "File" of menu bar 1
         end tell
     end tell
@@ -187,11 +206,14 @@ end run
 
 FCP_PLAYBACK = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    set actionName to item 1 of argv
-    set keyName to item 2 of argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    set actionName to item 2 of argv
+    set keyName to item 3 of argv
+    tell application id appID to activate
     delay 0.3
     tell application "System Events"
         if actionName is "toggle" then
@@ -207,14 +229,17 @@ end run
 
 FCP_NAVIGATE = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    set originalTimecode to item 1 of argv
-    set cleanTimecode to item 2 of argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    set originalTimecode to item 2 of argv
+    set cleanTimecode to item 3 of argv
+    tell application id appID to activate
     delay 0.3
     tell application "System Events"
-        tell process "Final Cut Pro"
+        tell (first application process whose bundle identifier is appID)
             key code 35 using control down
             delay 0.3
             keystroke cleanTimecode
@@ -229,11 +254,14 @@ end run
 
 FCP_SELECT_TOOL = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    set toolName to item 1 of argv
-    set keyName to item 2 of argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    set toolName to item 2 of argv
+    set keyName to item 3 of argv
+    tell application id appID to activate
     delay 0.2
     tell application "System Events" to keystroke keyName
     return "Tool: " & toolName
@@ -243,9 +271,12 @@ end run
 
 FCP_UNDO = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    tell application id appID to activate
     delay 0.2
     tell application "System Events" to keystroke "z" using command down
     return "Undo performed"
@@ -255,9 +286,12 @@ end run
 
 FCP_REDO = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    tell application id appID to activate
     delay 0.2
     tell application "System Events" to keystroke "z" using {command down, shift down}
     return "Redo performed"
@@ -267,23 +301,26 @@ end run
 
 FCP_MENU_COMMAND = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    set argumentCount to count argv
+    set appID to item 1 of argv
+    set argumentCount to (count argv) - 1
     if argumentCount is not 4 and argumentCount is not 5 then
         error "Expected validated menu path arguments"
     end if
-    set originalPath to item 2 of argv
-    set menuName to item 3 of argv
-    set parentItemName to item 4 of argv
-    tell application "Final Cut Pro" to activate
+    set originalPath to item 3 of argv
+    set menuName to item 4 of argv
+    set parentItemName to item 5 of argv
+    tell application id appID to activate
     delay 0.5
     tell application "System Events"
-        tell process "Final Cut Pro"
+        tell (first application process whose bundle identifier is appID)
             if argumentCount is 4 then
                 click menu item parentItemName of menu menuName of menu bar 1
             else
-                set childItemName to item 5 of argv
+                set childItemName to item 6 of argv
                 click menu item childItemName of menu 1 of menu item parentItemName of menu menuName of menu bar 1
             end if
         end tell
@@ -295,13 +332,16 @@ end run
 
 FCP_KEYBOARD_SHORTCUT = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    set originalShortcut to item 1 of argv
-    set keyName to item 2 of argv
+    set appID to item 1 of argv
+    set originalShortcut to item 2 of argv
+    set keyName to item 3 of argv
     set modifierList to {}
-    if (count argv) > 2 then
-        repeat with argumentIndex from 3 to count argv
+    if (count argv) > 3 then
+        repeat with argumentIndex from 4 to count argv
             set modifierName to item argumentIndex of argv
             if modifierName is "command" then
                 set end of modifierList to command down
@@ -314,7 +354,7 @@ on run argv
             end if
         end repeat
     end if
-    tell application "Final Cut Pro" to activate
+    tell application id appID to activate
     delay 0.2
     tell application "System Events"
         if keyName is "space" then
@@ -342,14 +382,17 @@ end run
 
 FCP_SHARE = OsaProgram(
     "AppleScript",
-    """
+    ui_scripting=True,
+    targets_final_cut=True,
+    source="""
 on run argv
-    tell application "Final Cut Pro" to activate
+    set appID to item 1 of argv
+    tell application id appID to activate
     delay 0.5
     tell application "System Events"
-        tell process "Final Cut Pro"
-            if (count argv) > 0 and item 1 of argv is not "" then
-                set destinationName to item 1 of argv
+        tell (first application process whose bundle identifier is appID)
+            if (count argv) > 1 and item 2 of argv is not "" then
+                set destinationName to item 2 of argv
                 click menu item destinationName of menu 1 of menu item "Share" of menu "File" of menu bar 1
                 return "Share triggered: " & destinationName
             end if
@@ -406,6 +449,66 @@ def parse_shortcut(keys: str) -> tuple[str, tuple[str, ...]]:
     return key, tuple(modifiers)
 
 
+_AUTOMATION_MARKERS = ("-1743", "not authorized to send apple events", "not permitted to send")
+# -1719 is deliberately absent: it also means "Invalid index" (a wrong menu name).
+_ACCESSIBILITY_MARKERS = (
+    "-25211",
+    "(1002)",  # System Events: not allowed to send keystrokes (message is localized)
+    "not allowed to send keystrokes",
+    "assistive access",
+    "not allowed assistive",
+    "accessibility",
+)
+_AUTOMATION_HINT = (
+    "Allow the app running fcp-mcp (your terminal or MCP client) to control "
+    "{target} in System Settings > Privacy & Security > Automation"
+)
+_ACCESSIBILITY_HINT = (
+    "Allow the app running fcp-mcp (your terminal or MCP client) in System "
+    "Settings > Privacy & Security > Accessibility"
+)
+
+
+def final_cut_app() -> InstalledApp:
+    """The installed Final Cut Pro, found by bundle id (any edition)."""
+    app = find_final_cut_pro()
+    if app is None:
+        raise FCPMCPError(
+            ErrorCode.DEPENDENCY_MISSING,
+            "Final Cut Pro is not installed in /Applications or ~/Applications",
+            {"bundle_ids": list(FINAL_CUT_PRO_BUNDLE_IDS)},
+        )
+    return app
+
+
+def _permissions_for(program: OsaProgram) -> list[str]:
+    permissions = ["automation"] if program.targets_final_cut else []
+    if program.ui_scripting:
+        permissions.append("accessibility")
+    return permissions
+
+
+def classify_failure(stderr: str, program: OsaProgram) -> FCPMCPError:
+    """Turn osascript stderr into a coded error naming any missing permission."""
+    lowered = stderr.lower()
+    target = "Final Cut Pro" if program.targets_final_cut else "the target app"
+    if any(marker in lowered for marker in _AUTOMATION_MARKERS):
+        return FCPMCPError(
+            ErrorCode.PERMISSION_DENIED,
+            "macOS Automation permission is missing: " + _AUTOMATION_HINT.format(target=target),
+            {"permission": "automation", "stderr": stderr},
+        )
+    if any(marker in lowered for marker in _ACCESSIBILITY_MARKERS):
+        return FCPMCPError(
+            ErrorCode.PERMISSION_DENIED,
+            "macOS Accessibility permission is missing: " + _ACCESSIBILITY_HINT,
+            {"permission": "accessibility", "stderr": stderr},
+        )
+    if "not authorized" in lowered or "not permitted" in lowered:
+        return FCPMCPError(ErrorCode.PERMISSION_DENIED, stderr, {"stderr": stderr})
+    return FCPMCPError(ErrorCode.COMMAND_FAILED, stderr or "osascript failed")
+
+
 def run_osascript(
     program: OsaProgram,
     args: Sequence[str] = (),
@@ -413,14 +516,25 @@ def run_osascript(
     timeout: float = 10,
     config: RuntimeConfig,
     runner: Callable[..., CompletedProcess[str]] = subprocess.run,
+    app: InstalledApp | None = None,
 ) -> str:
+    """Run ``program`` with a hard timeout.
+
+    Programs that target Final Cut Pro receive the discovered bundle id as
+    their first argument. A timeout usually means macOS is showing an
+    Automation or Accessibility prompt; the error names the permission.
+    """
     require_live_control(config)
+    prefix: list[str] = []
+    if program.targets_final_cut:
+        prefix = [(app or final_cut_app()).bundle_id]
     command = [
         "osascript",
         "-l",
         program.language,
         "-e",
         program.source,
+        *prefix,
         *(str(argument) for argument in args),
     ]
     try:
@@ -432,9 +546,19 @@ def run_osascript(
             check=False,
         )
     except subprocess.TimeoutExpired as error:
+        permissions = _permissions_for(program)
+        hint = (
+            " macOS may be waiting for you to approve "
+            + " and ".join(permissions)
+            + " access for the app running fcp-mcp; approve it in System Settings > "
+            "Privacy & Security and retry."
+            if permissions
+            else ""
+        )
         raise FCPMCPError(
             ErrorCode.COMMAND_FAILED,
-            f"osascript timed out after {timeout:g} seconds",
+            f"osascript timed out after {timeout:g} seconds.{hint}",
+            {"timeout_seconds": timeout, "possible_permissions": permissions},
         ) from error
     except FileNotFoundError as error:
         raise FCPMCPError(
@@ -453,11 +577,5 @@ def run_osascript(
         ) from error
 
     if result.returncode:
-        stderr = (result.stderr or "").strip()
-        denied = any(
-            marker in stderr.lower()
-            for marker in ("not authorized", "not permitted", "assistive", "accessibility")
-        )
-        code = ErrorCode.PERMISSION_DENIED if denied else ErrorCode.COMMAND_FAILED
-        raise FCPMCPError(code, stderr or "osascript failed")
+        raise classify_failure((result.stderr or "").strip(), program)
     return (result.stdout or "").strip()

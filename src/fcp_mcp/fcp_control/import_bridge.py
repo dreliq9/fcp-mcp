@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,8 @@ from fcp_mcp.contracts import ErrorCode, FCPMCPError
 from fcp_mcp.fcp_control.import_staging import ImportStaging, SealedImport, read_source
 from fcp_mcp.fcpxml.time_utils import RationalTime
 from fcp_mcp.fcpxml.validator import FCPXMLValidator
+from fcp_mcp.motion import library as motion_library
+from fcp_mcp.motion.library import TemplateRoot
 from fcp_mcp.profiles import ApprovalMode
 from fcp_mcp.result_models.common import ArtifactReference
 from fcp_mcp.result_models.import_bridge import (
@@ -33,26 +36,24 @@ from fcp_mcp.result_models.import_bridge import (
 )
 from fcp_mcp.result_models.live import StrictFrozenModel
 from fcp_mcp.security.paths import PathPolicy
+from fcp_mcp.utils.apps import InstalledApp, final_cut_interchange_resources, find_final_cut_pro
 from fcp_mcp.utils.safe_xml import parse_string
 from fcp_mcp.workflow.artifacts import ArtifactKind, ArtifactMetadataV1, ArtifactStore, StatePaths
 from fcp_mcp.workflow.locking import DestinationLock
 from fcp_mcp.workflow.models import canonical_json
 
-FCP_RESOURCES = Path(
-    "/Applications/Final Cut Pro.app/Contents/Frameworks/Interchange.framework/Versions/A/Resources"
-)
-MOTION_TEMPLATES = Path(
-    "/Applications/Final Cut Pro.app/Contents/PlugIns/MediaProviders/MotionEffect.fxp/"
-    "Contents/Resources/PETemplates.localized"
-)
 _GUARD_NAMESPACE = UUID("c314fc80-7ab5-4eb0-a87a-ea55c65abeb0")
 
+# Both programs receive the discovered Final Cut bundle id as their first
+# argument (see automation.run_osascript), so any edition is addressed.
 OPEN_DOCUMENT = automation.OsaProgram(
     "AppleScript",
-    """
+    targets_final_cut=True,
+    source="""
 on run argv
-    set xmlPath to item 1 of argv
-    tell application id "com.apple.FinalCut"
+    set appID to item 1 of argv
+    set xmlPath to item 2 of argv
+    tell application id appID
         activate
         open POSIX file xmlPath
     end tell
@@ -63,9 +64,10 @@ end run
 
 INSPECT_LIBRARIES = automation.OsaProgram(
     "JavaScript",
-    """
+    targets_final_cut=True,
+    source="""
 function run(argv) {
-    const app = Application("com.apple.FinalCut");
+    const app = Application(argv[0]);
     if (!app.running()) { throw new Error("Final Cut Pro must already be running"); }
     return JSON.stringify(app.libraries().map(function(library) {
         return {
@@ -158,37 +160,117 @@ def _file_path(value: str) -> Path:
     return Path(unquote(url.path)).resolve()
 
 
+def same_path(first: Path | str, second: Path | str) -> bool:
+    """Compare paths ignoring Unicode normalization (APFS keeps NFC or NFD as typed)."""
+    return unicodedata.normalize("NFC", str(first)) == unicodedata.normalize("NFC", str(second))
+
+
 def _observed_library_path(value: str) -> Path:
     if value.startswith("/"):
         return Path(value).resolve()
     return _file_path(value)
 
 
-def _normalize_factory_effect(effect: ET.Element) -> None:
+_FACTORY_SUFFIXES = (".moti", ".moef", ".motr", ".motn", ".mopn")
+_FXPLUG_UID = re.compile(r"^FxPlug:[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
+
+
+def installed_final_cut() -> InstalledApp:
+    app = find_final_cut_pro()
+    if app is None:
+        raise _coded(
+            ErrorCode.DEPENDENCY_MISSING,
+            "Final Cut Pro is not installed",
+            "Install Final Cut Pro in /Applications or ~/Applications.",
+        )
+    return app
+
+
+def interchange_resources() -> Path:
+    """Directory of the installed Final Cut Pro's FCPXML DTDs."""
+    return final_cut_interchange_resources(installed_final_cut())
+
+
+def template_roots() -> list[TemplateRoot]:
+    """User Motion Templates folder plus every built-in root of the installed app."""
+    return motion_library.template_roots()
+
+
+def _check_effect(effect: ET.Element, roots: list[TemplateRoot]) -> str | None:
+    """Validate one ``<effect>`` resource; return a description if it is missing.
+
+    Accepted: Motion templates by uid (``.../`` built-in, resolved against
+    every built-in root; ``~/`` relative to the user Motion Templates folder)
+    that exist on disk, ``FxPlug:<UUID>`` plug-in uids, and native uids
+    without path characters. ``src`` locators must point at the resolved
+    template and are removed so Final Cut resolves the uid itself.
+    """
     uid, src = effect.get("uid", ""), effect.get("src")
-    if uid.startswith(".../"):
-        relative = PurePosixPath(uid[4:])
-        factory = MOTION_TEMPLATES.resolve()
-        expected = factory.joinpath(relative).resolve()
+    template_prefix = next(
+        (prefix for prefix in (".../", "~/") if uid.startswith(prefix)), None
+    )
+    if template_prefix is not None:
+        relative = PurePosixPath(uid[len(template_prefix):])
         if (
             relative.is_absolute()
             or ".." in relative.parts
-            or not expected.is_relative_to(factory)
-            or not expected.is_file()
-            or expected.suffix not in {".moti", ".moef", ".motr", ".mopn"}
-            or (src is not None and _file_path(src) != expected)
+            or relative.suffix not in _FACTORY_SUFFIXES
         ):
             raise _coded(
                 ErrorCode.UNSUPPORTED_CONTRACT,
-                "Effect is not an installed factory template",
-                "Use an installed factory UID with its matching locator, or remove the external template.",
+                "Effect uid is not a Motion template path",
+                "Use a template uid listed by fcp_search_motion_templates.",
+            )
+        source = "built-in" if template_prefix == ".../" else "user"
+        locator = _file_path(src) if src is not None else None
+        resolved = motion_library.resolve_template(
+            uid,
+            [root for root in roots if root.source == source],
+            extensions=_FACTORY_SUFFIXES,
+        )
+        if resolved is None:
+            escapes = any(
+                (root.path / relative).exists() for root in roots if root.source == source
+            )
+            if locator is not None or escapes:
+                raise _coded(
+                    ErrorCode.UNSUPPORTED_CONTRACT,
+                    "Effect locator or template path is outside the installed template folders",
+                    "Use the uid of a template installed in a Motion Templates folder, without src.",
+                )
+            return f"{effect.get('name') or effect.get('id', '')} ({uid})"
+        if locator is not None and locator != resolved[1]:
+            raise _coded(
+                ErrorCode.UNSUPPORTED_CONTRACT,
+                "Effect locator does not match its installed template",
+                "Remove the src attribute or point it at the installed template.",
             )
         effect.attrib.pop("src", None)
-    elif src is not None or "/" in uid or "\\" in uid or ":" in uid:
+        return None
+    path_like = "/" in uid or "\\" in uid or (":" in uid and not _FXPLUG_UID.match(uid))
+    if src is not None or path_like:
         raise _coded(
             ErrorCode.UNSUPPORTED_CONTRACT,
             "External effect locator is unsupported",
-            "Use an installed factory template UID or a native Final Cut effect UID.",
+            "Use an installed Motion template uid, an FxPlug:<UUID> uid, or a native effect uid.",
+        )
+    return None
+
+
+def check_effects(root: ET.Element) -> None:
+    effects = root.findall("resources/effect")
+    if not effects:
+        return
+    roots = template_roots()
+    missing = [item for effect in effects if (item := _check_effect(effect, roots))]
+    if missing:
+        raise FCPMCPError(
+            ErrorCode.DEPENDENCY_MISSING,
+            "Motion templates are not installed: " + "; ".join(missing),
+            {
+                "missing": missing,
+                "hint": "Install the templates or remove them; Final Cut would render them as missing.",
+            },
         )
 
 
@@ -203,7 +285,7 @@ def _validate_candidate(path: Path) -> None:
         raise _coded(
             ErrorCode.INVALID_ARGUMENTS, "Invalid FCPXML version", "Use an Apple FCPXML version."
         )
-    dtd_path = FCP_RESOURCES / f"FCPXMLv{version.replace('.', '_')}.dtd"
+    dtd_path = interchange_resources() / f"FCPXMLv{version.replace('.', '_')}.dtd"
     if not dtd_path.is_file():
         raise _coded(
             ErrorCode.DEPENDENCY_MISSING,
@@ -383,7 +465,7 @@ class ImportBridge:
             if o.get("key") == "library location"
         ]
         locations += [el.get("location") for el in root.findall("library") if el.get("location")]
-        if any(_file_path(value) != library for value in locations):
+        if any(not same_path(_file_path(value), library) for value in locations):
             raise _coded(
                 ErrorCode.INVALID_ARGUMENTS,
                 "Embedded destination differs from requested library",
@@ -406,8 +488,7 @@ class ImportBridge:
                 "Alternate bookmarks are unsupported",
                 "Use explicit local media URLs.",
             )
-        for effect in root.findall("resources/effect"):
-            _normalize_factory_effect(effect)
+        check_effects(root)
         for embedded_library in root.findall("library"):
             if embedded_library.get("location"):
                 embedded_library.set("location", library.as_uri())
@@ -472,7 +553,7 @@ class ImportBridge:
                 "Media is snapshotted within the configured artifact byte budget; FCP is asked to copy assets.",
                 "Snapshots are retained for asynchronous app reads, including after metadata observation.",
                 "Read-only staging protects ordinary tool writes, not malicious same-user or privileged processes.",
-                "External Motion templates and locator resources are unsupported; factory effect UIDs remain supported.",
+                "Motion templates must be installed: built-in (.../) and user Motion Templates (~/) uids are checked on disk; locator resources are unsupported.",
                 "Apple may create a library if the target disappears before it processes the request.",
                 "Warnings remain visible. Preparation requires an existing library.",
             ],
@@ -562,7 +643,9 @@ class ImportBridge:
                 )
             try:
                 libraries = self._libraries()
-                matches = [lib for lib in libraries if _observed_library_path(lib.file) == target]
+                matches = [
+                    lib for lib in libraries if same_path(_observed_library_path(lib.file), target)
+                ]
             except FCPMCPError as error:
                 return self._result(
                     plan,
@@ -728,7 +811,7 @@ class ImportBridge:
                         hint="Wait or resolve app prompts, then reconcile again without importing.",
                     ),
                 )
-            if len(found) != 1 or found[0].library_path != str(target):
+            if len(found) != 1 or not same_path(found[0].library_path, target):
                 return self._result(
                     plan,
                     "ambiguous",

@@ -17,7 +17,15 @@ from fcp_mcp.config import RuntimeConfig
 from fcp_mcp.contracts import FCPMCPError
 from fcp_mcp.result_models.common import LegacyTextResult, ToolOutcome
 from fcp_mcp.security.paths import PathPolicy
+from fcp_mcp.utils.apps import InstalledApp
 from fcp_mcp.version import distribution_version, package_version
+
+_FCP_EDITION = InstalledApp(
+    path=Path("/Applications/Final Cut Pro.app"),
+    bundle_id="com.apple.FinalCut",
+    executable="Final Cut Pro",
+    version="12.2",
+)
 
 HOSTILE = 'x" & do shell script "touch /tmp/pwned" & "'
 
@@ -619,6 +627,7 @@ def test_fcp_running_probe_failure_is_a_command_error(monkeypatch):
         raise TimeoutError("probe stalled")
 
     monkeypatch.setattr(server.subprocess, "run", time_out)
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: _FCP_EDITION)
 
     with pytest.raises(FCPMCPError, match="command_failed"):
         server.fcp_is_running()
@@ -668,6 +677,7 @@ async def test_tool_boundary_codes_schema_validation_as_invalid_arguments():
 
 
 def test_fcp_running_probe_success_remains_json(monkeypatch):
+    monkeypatch.setattr(automation, "find_final_cut_pro", lambda: _FCP_EDITION)
     monkeypatch.setattr(
         server.subprocess,
         "run",

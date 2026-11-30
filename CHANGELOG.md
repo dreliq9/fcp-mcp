@@ -3,6 +3,119 @@
 All notable changes to fcp-mcp are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Added
+
+- Composition tools in the `edit` and `full` profiles:
+  `fcpxml_set_clip_transform`, `fcpxml_add_video_effect`,
+  `fcpxml_add_connected_title`, `fcpxml_add_connected_generator`, and
+  `fcpxml_add_transform_keyframes`. They set static transforms, apply
+  `filter-video` effects (reusing `<effect>` resources by exact uid), connect
+  titles and generators at a sequence time and lane with parent-local
+  offsets, and write `keyframeAnimation` transform keyframes. Every insertion
+  follows Apple's DTD child order and each commit is re-read and verified.
+- `fcpxml_compose_batch` (`edit`/`full`) applies an ordered list of
+  composition operations (`set_clip_transform`, `add_video_effect`,
+  `add_connected_title`, `add_connected_generator`, `add_transform_keyframes`,
+  `add_transition_template`) to one in-memory document and commits once:
+  every operation is validated first, later operations see earlier results,
+  and the batch is all-or-nothing unless `stop_on_error=false`. Limits: 5000
+  operations, 8 MiB of `operations_json`. The single tools and the batch
+  share one parse/apply implementation (`fcpxml/compose_ops.py`).
+- `fcpxml_add_captions` (`edit`/`full`) writes native Final Cut captions
+  (`<caption>` with role `iTT?captionFormat=ITT.<lang>` or
+  `SRT?captionFormat=SRT.<lang>`) from SRT/WebVTT files (BOM, CRLF, markup and
+  WebVTT headers/settings handled) or inline cues, with optional word/character
+  re-chunking (time shared by character count), frame snapping, minimum
+  duration without overlap, iTT placement and text styling. Each caption is
+  anchored to the storyline clip under its start. Also available as the
+  `add_captions` batch operation (inline cues). Limits: 10000 cues, 5 MiB files.
+- `fcpxml_create_from_cut_list` (`edit`/`full`) builds an editable project
+  from source recordings and a JSON cut list (`sources`, `ranges` with
+  `start`/`end` and optional `name`, `gain_db`, `note`, `video_source`; other
+  keys ignored). Sources are probed with ffprobe for frame rate, size,
+  display rotation and start timecode; boundaries snap to the source frame
+  grid, durations to the sequence grid; one asset per source; any sequence
+  size including 9:16. Limits: 20000 ranges, 200 sources, 10 MiB.
+- `fcpxml_add_connected_clip`, `fcpxml_set_clip_volume`, `fcpxml_set_clip_crop`,
+  `fcpxml_set_clip_blend` and `fcpxml_add_effect_param_keyframes` (`edit`/`full`,
+  also batch operations): connect video/still/audio files (ffprobe-probed,
+  one asset per file, stills as `<video>` with a 0s asset), keyframed
+  `adjust-volume` in dB for ducking, `adjust-crop` trim/crop rectangles,
+  `adjust-blend` opacity/mode with optional opacity keyframes, and
+  `<param><keyframeAnimation>` inside an effect's `filter-video`.
+- `fcpxml_create_from_cut_list` treats still images as stills; the rotation
+  handling is confirmed live in Final Cut Pro (Creator Studio).
+- WORKFLOWS.md recipe 12: from a cut list.
+- WORKFLOWS.md recipe 9: vertical split-screen composition.
+- `fcp_search_motion_templates` (all profiles) filters installed Motion
+  templates by text, category, and source, with a result cap.
+- `fcp_inspect_motion_template` (all profiles) reads a template's published
+  parameters (display name, FCPXML `param` key with a confidence flag, kind,
+  default, value, range, menu options), text layers, embedded FxPlug plug-in UUIDs, and scene
+  size/duration, without modifying the template. Only files inside a Motion
+  template folder are read.
+- `fcpxml_add_transition_template` (`edit`/`full`) inserts a transition from
+  any Motion transition template or effect uid as
+  `<transition><filter-video ref=…/>` (the DTD form), centred on the cut,
+  reusing the `<effect>` resource by uid.
+- `params_json` of the composition tools accepts
+  `{"<key>": {"name": "…", "value": "…"}}` so parameter keys from
+  `fcp_inspect_motion_template` round-trip with their display names, and
+  `fcpxml_add_connected_title` with `text=""` omits `<text>` so a template's
+  published text parameter can carry the text.
+- WORKFLOWS.md recipe 10: inspect a Motion template and apply it with
+  parameters.
+
+### Fixed
+
+- `fcpxml_import_srt` gave the Basic Title effect resource it creates no `uid`,
+  which the FCPXML DTD requires; it now uses the Basic Title uid.
+- `fcp_list_motion_templates` now lists titles, effects, transitions and
+  generators (it previously found only `.motn` files) from the user Motion
+  Templates folder, including third-party folders without `.localized`, and
+  from Final Cut Pro's built-in template roots. Records keep `category`,
+  `name` and `path` and add `uid` (the FCPXML effect uid: `.../…` for
+  built-ins, `~/…` relative to the Motion Templates folder for user
+  templates), `extension`, `source`, `root`, `group`, `collection`, and
+  preview image paths.
+- `fcp_doctor`, the Apple DTD release gate, and Compressor discovery find
+  Final Cut Pro and Compressor by bundle id (`com.apple.FinalCut`,
+  `com.apple.FinalCutApp`, `com.apple.FinalCutTrial`; `com.apple.Compressor`,
+  `com.apple.CompressorApp`) instead of a fixed `/Applications/... .app`
+  path, so editions such as "Final Cut Pro Creator Studio.app" are detected.
+  The executed Compressor binary is only taken from `/Applications`.
+- Live control and the import bridge address Final Cut Pro by its discovered
+  bundle id (`tell application id …` / `Application(<bundle id>)`) instead of
+  the name "Final Cut Pro" or `com.apple.FinalCut`; the bridge reads the
+  Apple DTD from the discovered app. `fcp_is_running` reads the app's running
+  state without launching it, and `fcp_import_xml` opens with `open -b`.
+- osascript failures name the missing macOS permission (Automation or
+  Accessibility, including the localized System Events "not allowed to send
+  keystrokes" error 1002) with `permission_denied`, and timeouts report which
+  permission prompt may be pending.
+- The import bridge compares library paths independently of Unicode
+  normalization (NFC/NFD), so libraries with accented names match what
+  Final Cut reports.
+- `fcpxml_prepare_import` accepts installed user Motion templates (`~/…`),
+  built-in templates from every built-in root (including generators and
+  transitions), and `FxPlug:<UUID>` uids; uninstalled templates are refused
+  with a list of what is missing.
+- The FCPXML parser reads an asset's media URL from its
+  `<media-rep kind="original-media">` child (FCPXML 1.9+) when the legacy
+  `src` attribute is absent, so validation and QC no longer warn that such
+  assets have no source path, and media-link checks and exports see them.
+- `fcpxml_reformat` now changes the primary sequence's format instead of the
+  first `<format>` in the file. When that format is shared with assets, it is
+  cloned for the sequence, so source media keeps its real frame size instead
+  of being re-described as the target aspect ratio.
+
+### Changed
+
+- Profile counts are `inspect=32`, `workflow=36`, `edit=92`, and `full=113`
+  tools.
+
 ## v0.3.0 — 2026-08-09 — Transactional AI piloting
 
 ### Added

@@ -26,6 +26,7 @@ from .config import RuntimeConfig
 from .contracts import DoctorReport, ErrorCode, FCPMCPError
 from .diagnostics import collect_doctor
 from .fcp_control.import_bridge import ImportBridge
+from .fcpxml import captions, compose_ops, composition, cut_list
 from .fcpxml.analysis import (
     analyze_pacing,
     analyze_timeline_stats,
@@ -67,13 +68,27 @@ from .result_models.fcpxml import (
     AppliedEffectRecord,
     AudioLevelCheckResult,
     AudioLevelObservationRecord,
+    CaptionRecord,
+    CaptionsMutationResult,
     CleanupMutationResult,
+    ClipAdjustmentMutationResult,
     ClipBatchMutationResult,
     ClipFieldMutationRecord,
     ClipListResult,
     ClipMutationRecord,
     ClipMutationResult,
     ClipRecord,
+    ClipTransformMutationResult,
+    ClipTransformRecord,
+    ComposeBatchResult,
+    ComposeFailureRecord,
+    ComposeOperationRecord,
+    ConnectedElementMutationResult,
+    ConnectedElementRecord,
+    ConnectedMediaMutationResult,
+    CutListClipRecord,
+    CutListProjectResult,
+    CutListSourceRecord,
     DiffChangeRecord,
     DiffCountsRecord,
     DuplicateDetectionResult,
@@ -102,8 +117,13 @@ from .result_models.fcpxml import (
     MarkerMutationResult,
     MarkerRecord,
     MediaLinkCheckResult,
+    MotionTemplateInspectionResult,
     MotionTemplateListResult,
+    MotionTemplateParameterRecord,
+    MotionTemplatePluginRecord,
     MotionTemplateRecord,
+    MotionTemplateSearchResult,
+    MotionTemplateTextLayerRecord,
     PacingAnalysisResult,
     PacingHistogram,
     PacingRecord,
@@ -119,15 +139,23 @@ from .result_models.fcpxml import (
     ShareDestinationListResult,
     SubtitleImportResult,
     TemplateListResult,
+    TemplateParamRecord,
     TemplateSaveResult,
     TimelineElementMutationRecord,
     TimelineElementMutationResult,
     TimelineStatsResult,
     TransactionReceiptResult,
+    TransformAnimationRecord,
+    TransformKeyframeMutationResult,
+    TransformKeyframeRecord,
     TransitionBatchMutationResult,
     TransitionMutationRecord,
     TransitionMutationResult,
+    TransitionTemplateMutationResult,
+    TransitionTemplateRecord,
     UnsupportedToolResult,
+    VideoEffectMutationResult,
+    VideoEffectRecord,
 )
 from .result_models.import_bridge import ImportBridgeResult, PreparedImportResult
 from .result_models.live import (
@@ -1176,23 +1204,11 @@ def _load_json_object(raw: str, label: str) -> dict[str, Any]:
 
 
 def _parse_time(raw: str, label: str) -> RationalTime:
-    try:
-        return RationalTime.from_fcpxml(raw)
-    except (ValueError, ZeroDivisionError) as error:
-        raise FCPMCPError(
-            ErrorCode.INVALID_ARGUMENTS,
-            f"{label} must be a valid FCPXML time: {raw}",
-        ) from error
+    return compose_ops.parse_time(raw, label)
 
 
 def _parse_positive_time(raw: str, label: str) -> RationalTime:
-    parsed = _parse_time(raw, label)
-    if parsed.numerator <= 0:
-        raise FCPMCPError(
-            ErrorCode.INVALID_ARGUMENTS,
-            f"{label} must be positive: {raw}",
-        )
-    return parsed
+    return compose_ops.parse_positive_time(raw, label)
 
 
 def _parse_nonnegative_time(raw: str, label: str) -> RationalTime:
@@ -1920,7 +1936,7 @@ def fcpxml_diff(
 
 
 # ============================================================================
-# Category 3: FCPXML Editing (12 tools)
+# Category 3: FCPXML Editing (25 tools)
 # ============================================================================
 
 @TOOLS.tool(
@@ -2952,9 +2968,1418 @@ def fcpxml_add_audio(
     )
 
 
+def _parameter_records(element: ET.Element) -> list[TemplateParamRecord]:
+    return [
+        TemplateParamRecord(name=spec.name, key=spec.key, value=spec.value)
+        for spec in composition.param_specs_of(element)
+    ]
+
+
+def _committed_clip(
+    root: ET.Element,
+    name: str,
+    occurrence: int,
+) -> ET.Element:
+    return _committed_named(root, name, occurrence, composition.VISUAL_CLIP_TAGS)
+
+
+def _committed_named(
+    root: ET.Element,
+    name: str,
+    occurrence: int,
+    supported: Collection[str],
+) -> ET.Element:
+    try:
+        return composition.find_named_clip(
+            root, name, occurrence=occurrence, supported=supported
+        )
+    except FCPMCPError as error:
+        raise RuntimeError(
+            f"Committed FCPXML is missing expected clip '{name}'"
+        ) from error
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ClipTransformMutationResult,
+)
+def fcpxml_set_clip_transform(
+    path: str,
+    clip_name: str,
+    position_x: float = 0.0,
+    position_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    rotation: float = 0.0,
+    anchor_x: float = 0.0,
+    anchor_y: float = 0.0,
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ClipTransformMutationResult]:
+    """Set (add or replace) the static Transform of a clip (<adjust-transform>).
+
+    Units follow Apple's FCPXML reference: position and anchor are "x y"
+    offsets from the frame centre as a percentage of the project frame
+    HEIGHT (positive x = right, positive y = up). In a 1080x1920 project,
+    position_y=-25 moves the clip centre 480 px down; in 1920x1080,
+    position_x=10 moves it 108 px right. Anchor is assumed to use the same
+    units. Scale is a multiplier (1 = 100%) applied after Final Cut's spatial
+    conform (default "Fit"). Rotation is in degrees (counter-clockwise
+    positive, as in the inspector). Replacing a transform discards its
+    keyframed params (reported in the result).
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, title, or video (mc-clip is not transformable in FCPXML)
+        position_x: Horizontal offset from centre, % of frame height
+        position_y: Vertical offset from centre, % of frame height (up is positive)
+        scale_x: Horizontal scale multiplier
+        scale_y: Vertical scale multiplier
+        rotation: Rotation in degrees
+        anchor_x: Anchor point x, % of frame height
+        anchor_y: Anchor point y, % of frame height
+        occurrence: 1-based match index when several clips share clip_name (document order)
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_set_clip_transform(
+        clip_name, position_x, position_y, scale_x, scale_y, rotation, anchor_x, anchor_y,
+        occurrence,
+    )
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_set_clip_transform(mod.root, spec)
+    previous = applied.previous
+    expected = dict(applied.transform.attrib)
+    discarded = (
+        [param.get("name", "") for param in previous.findall("param")]
+        if previous is not None
+        else []
+    )
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    committed = _committed_clip(root, clip_name, occurrence)
+    committed_transforms = committed.findall("adjust-transform")
+    if (
+        len(committed_transforms) != 1
+        or committed_transforms[0].attrib != expected
+        or committed_transforms[0].findall("param")
+    ):
+        raise RuntimeError(
+            "Committed FCPXML is missing the requested transform"
+        )
+    committed_transform = committed_transforms[0]
+    return ToolOutcome(
+        text=(
+            f"Transform set on '{clip_name}'. Saved to: {receipt.destination}"
+        ),
+        structured=ClipTransformMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            transform=ClipTransformRecord(
+                clip_name=clip_name,
+                element_type=committed.tag,
+                occurrence=occurrence,
+                position=committed_transform.get("position", ""),
+                scale=committed_transform.get("scale", ""),
+                rotation=committed_transform.get("rotation", ""),
+                anchor=committed_transform.get("anchor", ""),
+                replaced=previous is not None,
+                discarded_animated_params=discarded,
+            ),
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=VideoEffectMutationResult,
+)
+def fcpxml_add_video_effect(
+    path: str,
+    clip_name: str,
+    effect_name: str,
+    effect_uid: str,
+    params_json: str = "{}",
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[VideoEffectMutationResult]:
+    """Apply a video effect to a clip (<filter-video> referencing an <effect> resource).
+
+    The <effect> resource is reused when one with exactly effect_uid exists;
+    otherwise it is added. effect_uid is passed through verbatim. Get it
+    from fcp_search_motion_templates / fcp_list_motion_templates (Motion
+    templates) or from an FCPXML Final Cut exported (fcpxml_list_effects).
+    Forms Final Cut uses: built-in templates ".../Effects.localized/<...>.moef";
+    templates in the user Motion Templates folder "~/Effects.localized/<...>.moef"
+    (relative to that folder; third-party FxPlug plug-ins such as film looks
+    usually ship this way, wrapping the plug-in); FxPlug filters used
+    directly "FxPlug:<UUID>"; native filters such as "FFGaussianBlur".
+    fcpxml_prepare_import accepts only factory ".../" uids (with
+    .moti/.moef/.motr/.mopn suffixes) or native uids without "/" or ":";
+    import other files with File > Import > XML.
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, title, or video
+        effect_name: Display name for the effect resource and filter
+        effect_uid: Effect uid exactly as Final Cut writes it
+        params_json: JSON object of parameter key -> value, or key -> {"value": ..., "name": ...} (keys from fcp_inspect_motion_template)
+        occurrence: 1-based match index when several clips share clip_name (document order)
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_video_effect(
+        clip_name, effect_name, effect_uid, params_json, occurrence
+    )
+    params = spec.params
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_video_effect(mod.root, spec)
+    created = applied.created
+    effect_ref = applied.effect.get("id", "")
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    committed = _committed_clip(root, clip_name, occurrence)
+    committed_effect = next(
+        (
+            candidate
+            for candidate in root.findall("resources/effect")
+            if candidate.get("id") == effect_ref
+            and candidate.get("uid") == effect_uid
+        ),
+        None,
+    )
+    filters = committed.findall("filter-video")
+    if (
+        committed_effect is None
+        or not filters
+        or filters[-1].get("ref") != effect_ref
+        or composition.param_specs_of(filters[-1]) != params
+    ):
+        raise RuntimeError(
+            "Committed FCPXML is missing the requested video effect"
+        )
+    return ToolOutcome(
+        text=(
+            f"Effect '{effect_name}' added to '{clip_name}'. "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=VideoEffectMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            effect=VideoEffectRecord(
+                clip_name=clip_name,
+                element_type=committed.tag,
+                occurrence=occurrence,
+                effect_ref=effect_ref,
+                effect_name=committed_effect.get("name", ""),
+                effect_uid=effect_uid,
+                resource_created=created,
+                filter_count=len(filters),
+                parameters=_parameter_records(filters[-1]),
+            ),
+        ),
+    )
+
+
+def _committed_connected(
+    root: ET.Element,
+    parent_index: int,
+    expected: ET.Element,
+) -> tuple[ET.Element, ET.Element]:
+    spine = composition.primary_spine(root)
+    children = list(spine)
+    if parent_index >= len(children):
+        raise RuntimeError("Committed FCPXML is missing the anchor clip")
+    parent = children[parent_index]
+    keys = ("ref", "name", "lane", "offset", "duration", "role")
+    committed = next(
+        (
+            candidate
+            for candidate in parent.findall(expected.tag)
+            if all(candidate.get(key) == expected.get(key) for key in keys)
+        ),
+        None,
+    )
+    if committed is None:
+        raise RuntimeError(
+            "Committed FCPXML is missing the connected element"
+        )
+    return parent, committed
+
+
+def _connected_record(
+    kind: str,
+    committed: ET.Element,
+    parent: ET.Element,
+    point: composition.ConnectionPoint,
+    effect: ET.Element,
+    created: bool,
+    timeline_offset: str,
+) -> ConnectedElementRecord:
+    transform = committed.find("adjust-transform")
+    return ConnectedElementRecord(
+        kind=kind,
+        element_type=committed.tag,
+        name=committed.get("name", ""),
+        ref=committed.get("ref", ""),
+        effect_name=effect.get("name", ""),
+        effect_uid=effect.get("uid", ""),
+        resource_created=created,
+        parent_name=parent.get("name", ""),
+        parent_element_type=parent.tag,
+        parent_offset=point.parent_offset.to_fcpxml(),
+        parent_start=point.parent_start.to_fcpxml(),
+        timeline_offset=timeline_offset,
+        offset=committed.get("offset", ""),
+        duration=committed.get("duration", ""),
+        lane=int(committed.get("lane", "0")),
+        role=committed.get("role", ""),
+        parameters=_parameter_records(committed),
+        has_text_element=committed.find("text") is not None,
+        position=transform.get("position") if transform is not None else None,
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ConnectedElementMutationResult,
+)
+def fcpxml_add_connected_title(
+    path: str,
+    text: str,
+    timeline_offset: str,
+    duration: str,
+    lane: int = 1,
+    anchor_clip_name: str = "",
+    title_name: str = "Basic Title",
+    title_uid: str = ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti",
+    font: str = "Helvetica",
+    font_size: float = 63.0,
+    font_face: str = "Bold",
+    font_color: str = "1 1 1 1",
+    alignment: str = "center",
+    position_x: float = 0.0,
+    position_y: float = 0.0,
+    params_json: str = "{}",
+    role: str = "Titles",
+    anchor_occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ConnectedElementMutationResult]:
+    """Connect a title to the primary storyline at a timeline time and lane.
+
+    The title is anchored to the primary-storyline item covering
+    timeline_offset (or to anchor_clip_name). timeline_offset uses the same
+    time space as primary-storyline offsets (sequence time, including the
+    sequence tcStart). The written offset is in the parent's local time:
+    offset = parent.start + (timeline_offset - parent.offset). Retimed
+    parents (timeMap) are rejected. position_x/position_y add an
+    adjust-transform in % of frame height (see fcpxml_set_clip_transform).
+
+    Text is written as <text>/<text-style> with the font settings below.
+    For templates that publish their own text or style parameters, pass
+    them in params_json using keys from fcp_inspect_motion_template; set
+    text to "" to omit the <text> element entirely (the clip is then named
+    after title_name).
+
+    Args:
+        path: Path to .fcpxml file
+        text: Title text (also the clip name); "" omits the <text> element
+        timeline_offset: Sequence time where the title starts (FCPXML time)
+        duration: Title duration (FCPXML time)
+        lane: Non-zero lane; positive is above the storyline, negative below
+        anchor_clip_name: Optional primary-storyline clip to anchor to
+        title_name: Title effect resource name
+        title_uid: Title effect uid (Motion .moti template), reused when already present
+        font: Font family
+        font_size: Font size in points
+        font_face: Font face (e.g. Regular, Bold)
+        font_color: RGBA, space-separated 0-1 floats
+        alignment: left, center, right, or justified
+        position_x: Horizontal offset from centre, % of frame height
+        position_y: Vertical offset from centre, % of frame height (up is positive)
+        params_json: JSON object of parameter key -> value, or key -> {"value": ..., "name": ...}
+        role: Title role
+        anchor_occurrence: 1-based match index when several clips share anchor_clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_connected_title(
+        text, timeline_offset, duration, lane, anchor_clip_name, title_name, title_uid,
+        font, font_size, font_face, font_color, alignment, position_x, position_y,
+        params_json, role, anchor_occurrence,
+    )
+    params = spec.placement.params
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_connected_title(mod.root, spec)
+    point, parent_index, created = applied.point, applied.parent_index, applied.created
+    style_id = applied.style_id
+    expected = ET.Element(applied.element.tag, dict(applied.element.attrib))
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    parent, committed = _committed_connected(root, parent_index, expected)
+    run = committed.find("text/text-style")
+    style_def_el = committed.find("text-style-def")
+    if text and (
+        run is None
+        or run.text != text
+        or run.get("ref") != style_id
+        or style_def_el is None
+        or style_def_el.get("id") != style_id
+    ):
+        raise RuntimeError("Committed FCPXML title is missing its text")
+    if not text and (run is not None or style_def_el is not None):
+        raise RuntimeError("Committed FCPXML title has unexpected text")
+    if composition.param_specs_of(committed) != params:
+        raise RuntimeError("Committed FCPXML title is missing its parameters")
+    committed_effect = next(
+        el for el in root.findall("resources/effect")
+        if el.get("id") == committed.get("ref")
+    )
+    return ToolOutcome(
+        text=(
+            f"Title '{text or title_name}' connected to '{parent.get('name', '')}' on lane "
+            f"{lane}. Saved to: {receipt.destination}"
+        ),
+        structured=ConnectedElementMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            element=_connected_record(
+                "title", committed, parent, point, committed_effect, created,
+                timeline_offset,
+            ),
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ConnectedElementMutationResult,
+)
+def fcpxml_add_connected_generator(
+    path: str,
+    generator_name: str,
+    generator_uid: str,
+    timeline_offset: str,
+    duration: str,
+    lane: int = 1,
+    anchor_clip_name: str = "",
+    params_json: str = "{}",
+    position_x: float = 0.0,
+    position_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    role: str = "",
+    anchor_occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ConnectedElementMutationResult]:
+    """Connect a generator (e.g. a Motion .motn template) at a timeline time and lane.
+
+    FCPXML represents generators as <video ref="..."> pointing to an
+    <effect> resource; the resource is reused when generator_uid already
+    exists. Placement and offset math match fcpxml_add_connected_title:
+    offset = parent.start + (timeline_offset - parent.offset), with
+    timeline_offset in sequence time. Position is % of frame height.
+
+    Args:
+        path: Path to .fcpxml file
+        generator_name: Generator display name (also the clip name)
+        generator_uid: Effect uid exactly as Final Cut writes it (e.g. ".../Generators.localized/<...>.motn")
+        timeline_offset: Sequence time where the generator starts (FCPXML time)
+        duration: Generator duration (FCPXML time)
+        lane: Non-zero lane; positive is above the storyline, negative below
+        anchor_clip_name: Optional primary-storyline clip to anchor to
+        params_json: JSON object of parameter key -> value, or key -> {"value": ..., "name": ...}
+        position_x: Horizontal offset from centre, % of frame height
+        position_y: Vertical offset from centre, % of frame height (up is positive)
+        scale_x: Horizontal scale multiplier
+        scale_y: Vertical scale multiplier
+        role: Optional video role
+        anchor_occurrence: 1-based match index when several clips share anchor_clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_connected_generator(
+        generator_name, generator_uid, timeline_offset, duration, lane, anchor_clip_name,
+        params_json, position_x, position_y, scale_x, scale_y, role, anchor_occurrence,
+    )
+    params = spec.placement.params
+    lane = spec.placement.lane
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_connected_generator(mod.root, spec)
+    point, parent_index, created = applied.point, applied.parent_index, applied.created
+    expected = ET.Element(applied.element.tag, dict(applied.element.attrib))
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    parent, committed = _committed_connected(root, parent_index, expected)
+    if composition.param_specs_of(committed) != params:
+        raise RuntimeError(
+            "Committed FCPXML generator is missing its parameters"
+        )
+    committed_effect = next(
+        el for el in root.findall("resources/effect")
+        if el.get("id") == committed.get("ref")
+    )
+    return ToolOutcome(
+        text=(
+            f"Generator '{generator_name}' connected to "
+            f"'{parent.get('name', '')}' on lane {lane}. "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=ConnectedElementMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            element=_connected_record(
+                "generator", committed, parent, point, committed_effect,
+                created, timeline_offset,
+            ),
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=TransformKeyframeMutationResult,
+)
+def fcpxml_add_transform_keyframes(
+    path: str,
+    clip_name: str,
+    param: str,
+    keyframes_json: str,
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[TransformKeyframeMutationResult]:
+    """Keyframe a Transform parameter (position, scale, rotation, or anchor) on a clip.
+
+    Writes <adjust-transform><param name=param><keyframeAnimation><keyframe/>
+    as in Apple's FCPXML Animation reference, creating an identity
+    adjust-transform when the clip has none and replacing any existing
+    animation of the same param. Keyframe times are in the clip's LOCAL
+    time: the clip's first frame is its start attribute (0s when absent), so
+    for a clip with start="3600s" the first frame is "3600s" (per the DTD's
+    local-timeline definition of start). Times outside start..start+duration
+    are rejected. Values use the units of
+    fcpxml_set_clip_transform (position/anchor in % of frame height).
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, title, or video
+        param: position, scale, rotation, or anchor
+        keyframes_json: JSON array of {"time": "<FCPXML time, clip-local>", "value": "x y" | [x, y] | number (rotation), "interp"?: "linear|ease|easeIn|easeOut", "curve"?: "linear|smooth"}
+        occurrence: 1-based match index when several clips share clip_name (document order)
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_transform_keyframes(
+        clip_name, param, keyframes_json, occurrence
+    )
+    specs = [keyframe.spec for keyframe in spec.keyframes]
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_transform_keyframes(mod.root, spec)
+    transform_created, replaced = applied.transform_created, applied.replaced
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    committed = _committed_clip(root, clip_name, occurrence)
+    committed_param = next(
+        (
+            candidate
+            for candidate in committed.findall("adjust-transform/param")
+            if candidate.get("name") == param
+        ),
+        None,
+    )
+    expected = [
+        {
+            "time": spec.time,
+            "value": spec.value,
+            "interp": spec.interp,
+            **({"curve": spec.curve} if spec.curve is not None else {}),
+        }
+        for spec in specs
+    ]
+    if committed_param is None or [
+        keyframe.attrib
+        for keyframe in committed_param.findall("keyframeAnimation/keyframe")
+    ] != expected:
+        raise RuntimeError(
+            "Committed FCPXML is missing the requested keyframes"
+        )
+    return ToolOutcome(
+        text=(
+            f"{len(specs)} {param} keyframes set on '{clip_name}'. "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=TransformKeyframeMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            animation=TransformAnimationRecord(
+                clip_name=clip_name,
+                element_type=committed.tag,
+                occurrence=occurrence,
+                param=param,
+                clip_start=committed.get("start") or "0s",
+                clip_duration=committed.get("duration", ""),
+                transform_created=transform_created,
+                replaced=replaced,
+                keyframes=[
+                    TransformKeyframeRecord(
+                        time=spec.time,
+                        value=spec.value,
+                        interp=spec.interp,
+                        curve=spec.curve,
+                    )
+                    for spec in specs
+                ],
+            ),
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=TransitionTemplateMutationResult,
+)
+def fcpxml_add_transition_template(
+    path: str,
+    after_clip_name: str,
+    effect_name: str,
+    effect_uid: str,
+    duration: str = "30030/30000s",
+    params_json: str = "{}",
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[TransitionTemplateMutationResult]:
+    """Insert a transition from any Motion transition template or effect uid.
+
+    Writes <transition name offset duration><filter-video ref=effect/>, the
+    form Apple's DTD and transition reference define (the effect is named by
+    a filter-video child, not a ref attribute). The <effect> resource is
+    reused by exact uid. This tool centres the transition on the cut after
+    after_clip_name (offset = cut - duration/2) and requires it to fit within
+    half of each neighbouring clip; neighbouring clips are not changed, so
+    Final Cut needs media handles for the overlap. (fcpxml_add_transition
+    instead starts at the cut.)
+    Find uids with fcp_search_motion_templates(category="Transitions") and
+    parameter keys with fcp_inspect_motion_template.
+
+    Args:
+        path: Path to .fcpxml file
+        after_clip_name: Storyline clip the transition follows
+        effect_name: Transition name (also the effect resource name)
+        effect_uid: Effect uid exactly as Final Cut writes it (e.g. ".../Transitions.localized/<...>.motr" or "~/Transitions.localized/<...>.motr")
+        duration: Transition duration (FCPXML time)
+        params_json: JSON object of parameter key -> value, or key -> {"value": ..., "name": ...}
+        occurrence: 1-based match index when several clips share after_clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_transition_template(
+        after_clip_name, effect_name, effect_uid, duration, params_json, occurrence
+    )
+    params = spec.params
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_transition_template(mod.root, spec)
+    placement, created = applied.placement, applied.created
+    expected_offset = placement.offset.to_fcpxml()
+    effect_ref = applied.effect.get("id", "")
+
+    receipt = _save_modifier_receipt(mod, output_path)
+    root = _committed_root(receipt)
+    committed_clip = _committed_named(
+        root, after_clip_name, occurrence, composition.ANCHOR_PARENT_TAGS
+    )
+    committed_spine = next(
+        (candidate for candidate in root.iter("spine") if committed_clip in list(candidate)),
+        None,
+    )
+    siblings = list(committed_spine) if committed_spine is not None else []
+    index = siblings.index(committed_clip) if committed_clip in siblings else -1
+    transition = siblings[index + 1] if 0 <= index < len(siblings) - 1 else None
+    filter_video = transition.find("filter-video") if transition is not None else None
+    if (
+        transition is None
+        or transition.tag != "transition"
+        or transition.get("offset") != expected_offset
+        or transition.get("duration") != duration
+        or filter_video is None
+        or filter_video.get("ref") != effect_ref
+        or composition.param_specs_of(filter_video) != params
+    ):
+        raise RuntimeError("Committed FCPXML is missing the added transition")
+    committed_effect = next(
+        el for el in root.findall("resources/effect") if el.get("id") == effect_ref
+    )
+    return ToolOutcome(
+        text=(
+            f"Transition '{effect_name}' added after '{after_clip_name}'. "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=TransitionTemplateMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            transition=TransitionTemplateRecord(
+                after_clip_name=after_clip_name,
+                next_clip_name=siblings[index + 2].get("name", "")
+                if index + 2 < len(siblings) else "",
+                name=transition.get("name", ""),
+                offset=expected_offset,
+                cut=placement.cut.to_fcpxml(),
+                duration=duration,
+                effect_ref=effect_ref,
+                effect_name=committed_effect.get("name", ""),
+                effect_uid=effect_uid,
+                resource_created=created,
+                parameters=_parameter_records(filter_video),
+            ),
+        ),
+    )
+
+
+_BATCH_DETAIL_LIMIT = 100
+
+
+def _batch_record(operation: compose_ops.BatchOperation, applied: Any) -> ComposeOperationRecord:
+    spec = operation.spec
+    if isinstance(applied, compose_ops.AppliedConnected):
+        return ComposeOperationRecord(
+            index=operation.index,
+            op=operation.op,
+            target=applied.element.get("name", ""),
+            element_type=applied.element.tag,
+            resource_created=applied.created,
+        )
+    if isinstance(applied, compose_ops.AppliedConnectedClip):
+        return ComposeOperationRecord(
+            index=operation.index,
+            op=operation.op,
+            target=applied.element.get("name", ""),
+            element_type=applied.element.tag,
+            resource_created=applied.created,
+        )
+    if isinstance(applied, (compose_ops.AppliedAdjustment, compose_ops.AppliedEffectParam)):
+        return ComposeOperationRecord(
+            index=operation.index,
+            op=operation.op,
+            target=spec.clip_name,
+            element_type=(
+                applied.element.tag
+                if isinstance(applied, compose_ops.AppliedAdjustment)
+                else "param"
+            ),
+            resource_created=None,
+        )
+    if isinstance(applied, compose_ops.AppliedCaptions):
+        return ComposeOperationRecord(
+            index=operation.index,
+            op=operation.op,
+            target=f"{len(applied.placed)} captions",
+            element_type="caption",
+            resource_created=None,
+        )
+    if isinstance(applied, compose_ops.AppliedTransition):
+        target, element_type, created = spec.after_clip_name, "transition", applied.created
+    elif isinstance(applied, compose_ops.AppliedEffect):
+        target, element_type, created = spec.clip_name, "filter-video", applied.created
+    elif isinstance(applied, compose_ops.AppliedKeyframes):
+        target, element_type, created = spec.clip_name, "keyframeAnimation", None
+    else:
+        target, element_type, created = spec.clip_name, "adjust-transform", None
+    return ComposeOperationRecord(
+        index=operation.index,
+        op=operation.op,
+        target=target,
+        element_type=element_type,
+        resource_created=created,
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ComposeBatchResult,
+)
+def fcpxml_compose_batch(
+    path: str,
+    operations_json: str,
+    output_path: str = "",
+    stop_on_error: bool = True,
+) -> ToolOutcome[ComposeBatchResult]:
+    """Apply many composition operations to one document and commit once.
+
+    operations_json is a JSON array of {"op": "<kind>", ...arguments}, where
+    each kind takes the same arguments as its single tool without path and
+    output_path: set_clip_transform, add_video_effect, add_connected_title,
+    add_connected_generator, add_transform_keyframes, add_transition_template,
+    and add_captions (with inline cues_json; subtitle files need
+    fcpxml_add_captions).
+    params_json and keyframes_json may be JSON strings or inline JSON values.
+    Every operation is validated before the file is opened; operations then
+    run in order on one in-memory document, so later operations see earlier
+    results (e.g. an effect on a title added earlier in the batch). The
+    document is validated and written once, atomically, with one receipt.
+
+    With stop_on_error=true (default) the batch is all-or-nothing: the first
+    failing operation aborts it with its index, op and error code, and
+    nothing is written. With stop_on_error=false failed operations are
+    skipped (each applies its lookups before mutating, so a failure leaves
+    the document unchanged) and reported; the rest are committed.
+    Limits: 5000 operations and 8 MiB of operations_json. The result lists
+    totals plus the first 100 operation and failure records.
+
+    Args:
+        path: Path to .fcpxml file
+        operations_json: JSON array of operations, e.g. [{"op": "add_connected_title", "text": "Hi", "timeline_offset": "0s", "duration": "2s"}]
+        output_path: Output file path (must differ from path)
+        stop_on_error: true = all-or-nothing; false = skip and report failing operations
+    """
+    if not isinstance(stop_on_error, bool):
+        raise FCPMCPError(ErrorCode.INVALID_ARGUMENTS, "stop_on_error must be a boolean")
+    operations = compose_ops.parse_operations(operations_json, media_resolver=_media_info)
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    outcome = compose_ops.apply_operations(mod.root, operations, stop_on_error=stop_on_error)
+    if not outcome.applied:
+        raise FCPMCPError(
+            ErrorCode.OPERATION_FAILED,
+            "No operation could be applied; nothing was written",
+            {"failures": [asdict(failure) for failure in outcome.failures[:_BATCH_DETAIL_LIMIT]]},
+        )
+    expected_sha256 = hashlib.sha256(mod.serialize()).hexdigest()
+    receipt = _save_modifier_receipt(mod, output_path)
+    if receipt.output_sha256 != expected_sha256:
+        raise RuntimeError("Committed FCPXML differs from the composed document")
+    records = [_batch_record(operation, applied) for operation, applied in outcome.applied]
+    op_counts: dict[str, int] = {}
+    for record in records:
+        op_counts[record.op] = op_counts.get(record.op, 0) + 1
+    failures = [
+        ComposeFailureRecord(
+            index=failure.index, op=failure.op, code=failure.code, message=failure.message
+        )
+        for failure in outcome.failures
+    ]
+    summary = f"{len(records)}/{len(operations)} operations applied"
+    if failures:
+        summary += f" ({len(failures)} skipped)"
+    return ToolOutcome(
+        text=f"{summary}. Saved to: {receipt.destination}",
+        structured=ComposeBatchResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            operation_count=len(operations),
+            applied_count=len(records),
+            failed_count=len(failures),
+            op_counts=op_counts,
+            resources_created=sum(1 for record in records if record.resource_created),
+            operations=records[:_BATCH_DETAIL_LIMIT],
+            operations_truncated=len(records) > _BATCH_DETAIL_LIMIT,
+            failures=failures[:_BATCH_DETAIL_LIMIT],
+            failures_truncated=len(failures) > _BATCH_DETAIL_LIMIT,
+        ),
+    )
+
+
+def _read_subtitle_source(source_path: str) -> list[captions.Cue]:
+    source = _resolve_input(source_path, suffixes={".srt", ".vtt"})
+    if source.stat().st_size > captions.MAX_SOURCE_BYTES:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            f"Subtitle file exceeds {captions.MAX_SOURCE_BYTES} bytes",
+        )
+    try:
+        content = source.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS, "Subtitle file must be UTF-8 text"
+        ) from error
+    return captions.parse_subtitles(content)
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=CaptionsMutationResult,
+)
+def fcpxml_add_captions(
+    path: str,
+    source_path: str = "",
+    cues_json: str = "",
+    caption_format: str = "itt",
+    language: str = "pt-BR",
+    max_words: int = 0,
+    max_chars: int = 0,
+    min_duration: str = "",
+    placement: str = "bottom",
+    font: str = "",
+    font_size: float = 0.0,
+    font_color: str = "",
+    background_color: str = "",
+    bold: bool = False,
+    italic: bool = False,
+    lane: int = 1,
+    role_name: str = "",
+    output_path: str = "",
+) -> ToolOutcome[CaptionsMutationResult]:
+    """Add native Final Cut captions (<caption>) from an SRT/WebVTT file or inline cues.
+
+    Captions land in Final Cut's caption roles (toggle, edit, and export as
+    captions), not as titles. The role is "<iTT|SRT>?captionFormat=<ITT|SRT>
+    .<language>". iTT captions honour placement (bottom, top, left, right);
+    style attributes are written only when set. Cue times are relative to the
+    start of the sequence (first frame = 0 regardless of tcStart); each
+    caption is anchored to the storyline clip covering its start (offset in
+    that clip's local time) and may run past that clip's end.
+
+    Re-chunking (max_words / max_chars > 0): each cue is split at word
+    boundaries into blocks within both limits (a longer single word stays
+    whole), and its time is shared in proportion to each block's character
+    count (spaces excluded). Boundaries are then snapped to the sequence
+    frame grid (at least one frame each). min_duration extends short
+    captions up to the next caption's start, never overlapping it.
+    Limits: 10000 cues, 5 MiB subtitle files.
+
+    Args:
+        path: Path to .fcpxml file
+        source_path: .srt or .vtt file (UTF-8); give this or cues_json
+        cues_json: JSON array of {"start", "end", "text"}; times as FCPXML time ("12/5s") or HH:MM:SS,mmm
+        caption_format: itt (supports placement) or srt
+        language: Language tag, e.g. en or pt-BR
+        max_words: Maximum words per caption after re-chunking (0 = keep cues)
+        max_chars: Maximum characters per caption after re-chunking (0 = keep cues)
+        min_duration: Minimum caption duration (FCPXML time), e.g. "1s"
+        placement: itt placement: bottom, top, left, or right
+        font: Optional font family
+        font_size: Optional font size (0 = Final Cut default)
+        font_color: Optional RGBA, space-separated 0-1 floats
+        background_color: Optional RGBA background
+        bold: Bold text
+        italic: Italic text
+        lane: Non-zero lane for the caption elements
+        role_name: Optional caption role name (default iTT or SRT)
+        output_path: Output file path
+    """
+    if bool(source_path) == bool(cues_json):
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            "Give exactly one of source_path or cues_json",
+        )
+    cues = (
+        _read_subtitle_source(source_path)
+        if source_path
+        else captions.parse_cues_json(cues_json)
+    )
+    spec = compose_ops.captions_spec(
+        cues, caption_format, language, max_words, max_chars, min_duration, placement,
+        font, font_size, font_color, background_color, bold, italic, lane, role_name,
+    )
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.apply_add_captions(mod.root, spec)
+    expected_sha256 = hashlib.sha256(mod.serialize()).hexdigest()
+    receipt = _save_modifier_receipt(mod, output_path)
+    if receipt.output_sha256 != expected_sha256:
+        raise RuntimeError("Committed FCPXML differs from the captioned document")
+    records = [
+        CaptionRecord(
+            index=index,
+            text=item.cue.text,
+            start=item.cue.start.to_fcpxml(),
+            duration=item.element.get("duration", ""),
+            parent_name=item.parent.get("name", ""),
+            parent_element_type=item.parent.tag,
+            offset=item.element.get("offset", ""),
+        )
+        for index, item in enumerate(applied.placed)
+    ]
+    count = len(records)
+    return ToolOutcome(
+        text=(
+            f"{count} captions added ({spec.style.role}). "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=CaptionsMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            caption_format=spec.style.caption_format,
+            role=spec.style.role,
+            language=spec.style.language,
+            source_cue_count=applied.source_cue_count,
+            caption_count=count,
+            parent_count=len({id(item.parent) for item in applied.placed}),
+            captions=records[:_BATCH_DETAIL_LIMIT],
+            captions_truncated=count > _BATCH_DETAIL_LIMIT,
+        ),
+    )
+
+
+def _commit_operation(
+    path: str, output_path: str, op: str, spec: Any
+) -> tuple[FCPXMLTransactionReceipt, Any]:
+    """Apply one compose operation and commit, verifying the committed bytes."""
+    mod = FCPXMLModifier(_resolve_input(path, suffixes={".fcpxml"}))
+    applied = compose_ops.OPERATIONS[op].apply(mod.root, spec)
+    expected_sha256 = hashlib.sha256(mod.serialize()).hexdigest()
+    receipt = _save_modifier_receipt(mod, output_path)
+    if receipt.output_sha256 != expected_sha256:
+        raise RuntimeError("Committed FCPXML differs from the edited document")
+    return receipt, applied
+
+
+def _adjustment_result(
+    receipt: FCPXMLTransactionReceipt,
+    operation: str,
+    spec: Any,
+    applied: Any,
+    keyframe_count: int,
+) -> ToolOutcome[ClipAdjustmentMutationResult]:
+    element = (
+        applied.element
+        if isinstance(applied, compose_ops.AppliedAdjustment)
+        else applied.filter_video
+    )
+    return ToolOutcome(
+        text=(
+            f"{operation.replace('_', ' ').capitalize()} set on '{spec.clip_name}'. "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=ClipAdjustmentMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            operation=operation,
+            clip_name=spec.clip_name,
+            element_type=applied.clip.tag,
+            occurrence=spec.occurrence,
+            adjustment=element.tag,
+            attributes=dict(element.attrib),
+            replaced=applied.replaced,
+            keyframe_count=keyframe_count,
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ConnectedMediaMutationResult,
+)
+def fcpxml_add_connected_clip(
+    path: str,
+    media_path: str,
+    timeline_offset: str,
+    duration: str,
+    source_start: str = "0s",
+    lane: int = 1,
+    anchor_clip_name: str = "",
+    name: str = "",
+    role: str = "",
+    position_x: float = 0.0,
+    position_y: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    gain_db: float | None = None,
+    output_path: str = "",
+) -> ToolOutcome[ConnectedMediaMutationResult]:
+    """Connect a video, still image, or audio file above or below the storyline.
+
+    For B-roll, screenshots/stills and sound effects or music. The file is
+    probed with ffprobe (inside the allowed roots) and gets one asset, reused
+    when the same file is already in the document; rotated phone video gets
+    its displayed size (confirmed live). Video and audio files become
+    <asset-clip>; still images become <video> (asset duration 0s, any clip
+    duration). Use a negative lane for audio (music, effects) and a positive
+    lane for picture. Placement matches the other connected tools: the clip
+    anchors to the storyline item covering timeline_offset (sequence time)
+    with offset = parent.start + (timeline_offset - parent.offset).
+    source_start is the time inside the file where the clip starts.
+
+    Args:
+        path: Path to .fcpxml file
+        media_path: Video, image, or audio file
+        timeline_offset: Sequence time where the clip starts (FCPXML time)
+        duration: Clip duration (FCPXML time)
+        source_start: Start inside the media (FCPXML time, default 0s)
+        lane: Non-zero lane (positive above, negative below)
+        anchor_clip_name: Optional storyline clip to anchor to
+        name: Clip name (default: file name)
+        role: Optional role (videoRole/audioRole/role as the element allows)
+        position_x: Horizontal offset, % of frame height (picture only)
+        position_y: Vertical offset, % of frame height (picture only)
+        scale_x: Horizontal scale (picture only)
+        scale_y: Vertical scale (picture only)
+        gain_db: Optional clip volume in dB (files with audio)
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_connected_clip(
+        media_path, timeline_offset, duration, _media_info, source_start, lane,
+        anchor_clip_name, name, role, position_x, position_y, scale_x, scale_y, gain_db,
+    )
+    receipt, applied = _commit_operation(path, output_path, "add_connected_clip", spec)
+    element = applied.element
+    return ToolOutcome(
+        text=(
+            f"'{element.get('name', '')}' connected to '{applied.point.parent.get('name', '')}' "
+            f"on lane {element.get('lane', '')}. Saved to: {receipt.destination}"
+        ),
+        structured=ConnectedMediaMutationResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            name=element.get("name", ""),
+            element_type=element.tag,
+            asset_id=applied.asset_id,
+            asset_created=applied.created,
+            parent_name=applied.point.parent.get("name", ""),
+            offset=element.get("offset", ""),
+            duration=element.get("duration", ""),
+            lane=int(element.get("lane", "0")),
+            is_still=spec.media.is_still,
+            has_video=spec.media.has_video,
+            has_audio=spec.media.has_audio,
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ClipAdjustmentMutationResult,
+)
+def fcpxml_set_clip_volume(
+    path: str,
+    clip_name: str,
+    gain_db: float = 0.0,
+    keyframes_json: str = "",
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ClipAdjustmentMutationResult]:
+    """Set a clip's volume (<adjust-volume amount="NdB">), optionally keyframed.
+
+    Keyframes animate the amount, e.g. to duck music under speech:
+    [{"time": "<clip-local time>", "value": -18}, ...] with values in dB
+    (numbers or "-18dB"); written as <param name="amount"><keyframeAnimation>.
+    Times are clip-local like fcpxml_add_transform_keyframes. Replaces any
+    existing adjust-volume.
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, mc-clip, or audio
+        gain_db: Static volume in dB (0 = unchanged level)
+        keyframes_json: Optional JSON array of {"time", "value" (dB), "interp"?, "curve"?}
+        occurrence: 1-based match index when several clips share clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_set_clip_volume(clip_name, gain_db, keyframes_json, occurrence)
+    receipt, applied = _commit_operation(path, output_path, "set_clip_volume", spec)
+    return _adjustment_result(receipt, "volume", spec, applied, len(spec.keyframes))
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ClipAdjustmentMutationResult,
+)
+def fcpxml_set_clip_crop(
+    path: str,
+    clip_name: str,
+    left: float = 0.0,
+    right: float = 0.0,
+    top: float = 0.0,
+    bottom: float = 0.0,
+    mode: str = "trim",
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ClipAdjustmentMutationResult]:
+    """Crop a clip (<adjust-crop mode> with <trim-rect> or <crop-rect>).
+
+    mode "trim" cuts the edges away and leaves the frame in place; "crop"
+    also scales the remaining picture to fill the frame (Final Cut's Trim and
+    Crop modes). Edge values are a percentage of the original frame height,
+    as the FCPXML DTD defines for these rectangles. Replaces any existing
+    adjust-crop.
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, title, or video
+        left: Left edge, % of frame height
+        right: Right edge, % of frame height
+        top: Top edge, % of frame height
+        bottom: Bottom edge, % of frame height
+        mode: trim or crop
+        occurrence: 1-based match index when several clips share clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_set_clip_crop(clip_name, left, right, top, bottom, mode, occurrence)
+    receipt, applied = _commit_operation(path, output_path, "set_clip_crop", spec)
+    return _adjustment_result(receipt, "crop", spec, applied, 0)
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ClipAdjustmentMutationResult,
+)
+def fcpxml_set_clip_blend(
+    path: str,
+    clip_name: str,
+    opacity: float = 1.0,
+    blend_mode: str = "",
+    opacity_keyframes_json: str = "",
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ClipAdjustmentMutationResult]:
+    """Set a clip's opacity and blend mode (<adjust-blend amount mode>), optionally keyframed.
+
+    opacity is 0-1. blend_mode is written verbatim (empty = Normal); copy the
+    value from a Final Cut export. opacity_keyframes_json animates the amount
+    ([{"time": "<clip-local time>", "value": 0.5}, ...]) as
+    <param name="amount"><keyframeAnimation>. Replaces any adjust-blend.
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Name of an asset-clip, clip, ref-clip, sync-clip, title, or video
+        opacity: Opacity 0-1
+        blend_mode: Optional blend mode as Final Cut writes it
+        opacity_keyframes_json: Optional JSON array of {"time", "value" (0-1), "interp"?, "curve"?}
+        occurrence: 1-based match index when several clips share clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_set_clip_blend(
+        clip_name, opacity, blend_mode, opacity_keyframes_json, occurrence
+    )
+    receipt, applied = _commit_operation(path, output_path, "set_clip_blend", spec)
+    return _adjustment_result(receipt, "blend", spec, applied, len(spec.keyframes))
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=ClipAdjustmentMutationResult,
+)
+def fcpxml_add_effect_param_keyframes(
+    path: str,
+    clip_name: str,
+    effect: str,
+    param_key: str,
+    keyframes_json: str,
+    param_name: str = "",
+    effect_occurrence: int = 1,
+    occurrence: int = 1,
+    output_path: str = "",
+) -> ToolOutcome[ClipAdjustmentMutationResult]:
+    """Keyframe a parameter of a video effect already on a clip.
+
+    The effect is found by its filter name or its resource name/uid;
+    param_key is the FCPXML key from fcp_inspect_motion_template (e.g.
+    "9999/10003/10007/10119/59/63"). Writes <param name key><keyframeAnimation>
+    inside that <filter-video>, replacing an existing param with the same key.
+    Values are written verbatim (numbers or strings such as "0.5 0.25").
+    Times are clip-local.
+
+    Args:
+        path: Path to .fcpxml file
+        clip_name: Clip carrying the effect
+        effect: Effect filter name, resource name, or uid
+        param_key: FCPXML parameter key
+        keyframes_json: JSON array of {"time", "value", "interp"?, "curve"?}
+        param_name: Display name (default: the key)
+        effect_occurrence: 1-based index when the clip has the effect more than once
+        occurrence: 1-based match index when several clips share clip_name
+        output_path: Output file path
+    """
+    spec = compose_ops.parse_add_effect_param_keyframes(
+        clip_name, effect, param_key, keyframes_json, param_name, effect_occurrence, occurrence
+    )
+    receipt, applied = _commit_operation(path, output_path, "add_effect_param_keyframes", spec)
+    return _adjustment_result(
+        receipt, "effect_param_keyframes", spec, applied, len(spec.keyframes)
+    )
+
+
 # ============================================================================
-# Category 4: FCPXML Generation (8 tools)
+# Category 4: FCPXML Generation (9 tools)
 # ============================================================================
+
+def _cut_list_text(cut_list_path: str, cut_list_json: str) -> str:
+    if bool(cut_list_path) == bool(cut_list_json):
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            "Give exactly one of cut_list_path or cut_list_json",
+        )
+    if cut_list_json:
+        return cut_list_json
+    source = _resolve_input(cut_list_path, suffixes={".json"})
+    if source.stat().st_size > cut_list.MAX_CUT_LIST_BYTES:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            f"Cut list exceeds {cut_list.MAX_CUT_LIST_BYTES} bytes",
+        )
+    return source.read_text(encoding="utf-8-sig")
+
+
+def _probe_cut_list_media(parsed: cut_list.CutList) -> dict[str, cut_list.MediaInfo]:
+    used = {cut.source for cut in parsed.ranges} | {
+        cut.video_source for cut in parsed.ranges if cut.video_source
+    }
+    return {
+        source_id: _media_info(raw_path)
+        for source_id, raw_path in parsed.sources.items()
+        if source_id in used
+    }
+
+
+def _media_info(raw_path: str) -> cut_list.MediaInfo:
+    """Probe a media file inside the allowed roots."""
+    from .media.ffprobe import probe_file
+
+    path = _resolve_input(raw_path)
+    return cut_list.media_info_from_probe(path, probe_file(str(path)))
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.OFFLINE_WRITE,
+    safety_hints=OFFLINE_WRITE,
+    result_model=CutListProjectResult,
+)
+def fcpxml_create_from_cut_list(
+    cut_list_path: str = "",
+    cut_list_json: str = "",
+    project_name: str = "Cut",
+    event_name: str = "Cuts",
+    format_name: str = "",
+    width: int = 0,
+    height: int = 0,
+    frame_rate: str = "",
+    output_path: str = "",
+) -> ToolOutcome[CutListProjectResult]:
+    """Build an editable project from source recordings and a cut list.
+
+    Each range becomes a storyline clip that references the ORIGINAL source
+    with start/duration (no rendering), so cuts can be extended or swapped
+    in Final Cut. Cut list JSON:
+    {"sources": {"<id>": "<media path>"},
+     "ranges": [{"source": "<id>", "start": <seconds|FCPXML time>, "end": ...,
+                 "name"?, "gain_db"?, "video_source"?, "note"?}],
+     "output"?: {"width": int, "height": int}}.
+    Other keys are ignored. The clip name is name, else id, else beat, else
+    the first 40 characters of quote. note becomes the clip's <note>;
+    gain_db an adjust-volume; video_source takes the picture from another
+    source at the same source time (a <clip> with <video> and an anchored
+    <audio>). Sources are probed with ffprobe (duration, frame rate, size,
+    display rotation, start timecode) and must be inside the allowed roots.
+    Boundaries snap to the source frame grid, durations to the sequence
+    grid; clips are contiguous. Ends up to one frame past a source are
+    clamped; later ends are errors. Sequence size: width/height arguments,
+    else output, else the first source's displayed size (rotated phone
+    footage counts as rotated). Frame rate: frame_rate ("29.97", "30",
+    "30000/1001" or "1001/30000s"), else the first source's.
+    Limits: 20000 ranges, 200 sources, 10 MiB of cut list JSON.
+
+    Args:
+        cut_list_path: Path to a .json cut list (give this or cut_list_json)
+        cut_list_json: Cut list JSON text
+        project_name: Project name
+        event_name: Event name
+        format_name: Optional sequence format name (default FFVideoFormatRateUndefined)
+        width: Sequence width in pixels (0 = from output or first source)
+        height: Sequence height in pixels (0 = from output or first source)
+        frame_rate: Sequence frame rate (empty = first source's)
+        output_path: Where to save (default: <project_name>.fcpxml in the output folder)
+    """
+    for label, value in (("width", width), ("height", height)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise FCPMCPError(ErrorCode.INVALID_ARGUMENTS, f"{label} must be >= 0")
+    if bool(width) != bool(height):
+        raise FCPMCPError(ErrorCode.INVALID_ARGUMENTS, "Give both width and height, or neither")
+    if not project_name.strip() or not event_name.strip():
+        raise FCPMCPError(ErrorCode.INVALID_ARGUMENTS, "project_name and event_name are required")
+    frame = cut_list.parse_frame_rate(frame_rate) if frame_rate else None
+    parsed = cut_list.parse_cut_list(_cut_list_text(cut_list_path, cut_list_json))
+    media = _probe_cut_list_media(parsed)
+    document = cut_list.build_document(
+        parsed, media, project_name=project_name, event_name=event_name,
+        format_name=format_name, width=width, height=height, frame_duration=frame,
+    )
+    ET.indent(document.root, space="    ")
+    xml_text = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'
+        + ET.tostring(document.root, encoding="unicode")
+        + "\n"
+    )
+    destination = _resolve_output(
+        output_path, default_name=f"{project_name}.fcpxml", suffixes={".fcpxml"}
+    )
+    receipt = commit_fcpxml(
+        source=None,
+        destination=destination,
+        xml_text=xml_text,
+        event_format=CONFIG.log_format,
+        operation="cut_list_save",
+    )
+    if receipt.output_sha256 != hashlib.sha256(xml_text.encode("utf-8")).hexdigest():
+        raise RuntimeError("Committed FCPXML differs from the built project")
+    sources = [
+        CutListSourceRecord(
+            id=source_id,
+            path=str(info.path),
+            asset_id=document.asset_ids[source_id],
+            duration=RationalTime(info.duration.numerator, info.duration.denominator).to_fcpxml(),
+            frame_duration=RationalTime(
+                info.frame_duration.numerator, info.frame_duration.denominator
+            ).to_fcpxml(),
+            width=info.width,
+            height=info.height,
+            coded_width=info.coded_width,
+            coded_height=info.coded_height,
+            rotation=info.rotation,
+            timecode_start=RationalTime(
+                info.timecode_start.numerator, info.timecode_start.denominator
+            ).to_fcpxml(),
+            has_video=info.has_video,
+            has_audio=info.has_audio,
+        )
+        for source_id, info in media.items()
+    ]
+    clips = [
+        CutListClipRecord(
+            index=item.range.index,
+            name=item.range.name,
+            source=item.range.source,
+            video_source=item.range.video_source,
+            element_type=item.element.tag,
+            offset=item.offset.to_fcpxml(),
+            start=item.start.to_fcpxml(),
+            duration=item.duration.to_fcpxml(),
+            gain_db=item.range.gain_db,
+        )
+        for item in document.placed
+    ]
+    frame_text = RationalTime(
+        document.sequence_frame.numerator, document.sequence_frame.denominator
+    ).to_fcpxml()
+    return ToolOutcome(
+        text=(
+            f"Project '{project_name}' built from {len(clips)} ranges "
+            f"({document.width}x{document.height}, {document.duration.to_fcpxml()}). "
+            f"Saved to: {receipt.destination}"
+        ),
+        structured=CutListProjectResult(
+            destination=_artifact_reference(receipt),
+            receipt=_receipt_result(receipt),
+            project_name=project_name,
+            event_name=event_name,
+            width=document.width,
+            height=document.height,
+            frame_duration=frame_text,
+            sequence_duration=document.duration.to_fcpxml(),
+            range_count=len(clips),
+            sources=sources,
+            clips=clips[:_BATCH_DETAIL_LIMIT],
+            clips_truncated=len(clips) > _BATCH_DETAIL_LIMIT,
+        ),
+    )
+
+
 
 @TOOLS.tool(
     tool_class=ToolClass.OFFLINE_WRITE,
@@ -3274,6 +4699,7 @@ def fcpxml_import_srt(
         title_ref = "r_subtitle"
         effect.set("id", title_ref)
         effect.set("name", "Basic Title")
+        effect.set("uid", compose_ops.DEFAULT_TITLE_UID)  # required by the DTD
 
     # Add subtitle clips as connected clips to the first spine clip
     spine = mod.root.find(".//spine")
@@ -3459,18 +4885,60 @@ def fcpxml_reformat(
 
     source_version = mod.root.get("version", "")
 
-    # Update format
-    format_element = next(mod.root.iter("format"), None)
+    # Update the format of the primary sequence. When that format resource is
+    # shared with assets (or other elements), clone it first so the source
+    # media keeps its real frame size instead of being re-described as the
+    # target aspect ratio.
+    sequence_element = next(mod.root.iter("sequence"), None)
+    sequence_format_id = (
+        sequence_element.get("format", "") if sequence_element is not None else ""
+    )
+    format_element = None
+    if sequence_format_id:
+        format_element = next(
+            (
+                el
+                for el in mod.root.iter("format")
+                if el.get("id") == sequence_format_id
+            ),
+            None,
+        )
+    if format_element is None:
+        format_element = next(mod.root.iter("format"), None)
     if format_element is None:
         raise FCPMCPError(
             ErrorCode.TARGET_NOT_FOUND,
             "FCPXML format resource not found",
         )
-    for fmt_el in (format_element,):
-        fmt_el.set("width", str(target_width))
-        fmt_el.set("height", str(target_height))
-        fmt_el.set("name", target_format_name)
-        break
+    format_id = format_element.get("id", "")
+    shared = format_id and any(
+        el is not sequence_element and el.get("format") == format_id
+        for el in mod.root.iter()
+    )
+    if shared and sequence_element is not None:
+        used_ids = {el.get("id") for el in mod.root.iter() if el.get("id")}
+        numbers = [
+            int(value[1:])
+            for value in used_ids
+            if value.startswith("r") and value[1:].isdigit()
+        ]
+        new_id = f"r{max(numbers, default=0) + 1}"
+        while new_id in used_ids:
+            new_id = f"r{int(new_id[1:]) + 1}"
+        clone = ET.Element("format", dict(format_element.attrib))
+        clone.set("id", new_id)
+        resources = mod.root.find("resources")
+        if resources is None:
+            raise FCPMCPError(
+                ErrorCode.TARGET_NOT_FOUND,
+                "FCPXML resources element not found",
+            )
+        resources.insert(list(resources).index(format_element) + 1, clone)
+        sequence_element.set("format", new_id)
+        format_element = clone
+    format_element.set("width", str(target_width))
+    format_element.set("height", str(target_height))
+    format_element.set("name", target_format_name)
 
     target_version = ""
     committed_width = 0
@@ -3483,7 +4951,22 @@ def fcpxml_reformat(
         nonlocal committed_height
         nonlocal committed_name
         root = ET.parse(candidate).getroot()
-        candidate_format = next(root.iter("format"), None)
+        candidate_sequence = next(root.iter("sequence"), None)
+        candidate_format_id = (
+            candidate_sequence.get("format", "")
+            if candidate_sequence is not None
+            else ""
+        )
+        candidate_format = next(
+            (
+                el
+                for el in root.iter("format")
+                if candidate_format_id and el.get("id") == candidate_format_id
+            ),
+            None,
+        )
+        if candidate_format is None:
+            candidate_format = next(root.iter("format"), None)
         if candidate_format is None:
             _raise_validation_failure(
                 "Reformat candidate is missing its format resource"
@@ -4441,38 +5924,236 @@ def fcpxml_check_duration(
     result_model=MotionTemplateListResult,
 )
 def fcp_list_motion_templates() -> ToolOutcome[MotionTemplateListResult]:
-    """List installed Motion templates (titles, transitions, generators, effects)."""
-    from .utils.paths import motion_templates_dir
+    """List installed Motion templates (titles, effects, transitions, generators).
 
-    templates_dir = motion_templates_dir()
-    if not templates_dir.exists():
+    Scans the user Motion Templates folder and the built-in template roots
+    inside the installed Final Cut Pro bundle (found by bundle id, so any
+    edition name works). Each record carries the FCPXML uid to use for an
+    <effect> resource: built-ins use ".../<path below the built-in root>",
+    user templates use "~/<path below Motion Templates.localized>". The text
+    channel maps each category to its template names.
+    """
+    from .motion import library
+
+    roots = library.template_roots()
+    if not any(root.path.is_dir() for root in roots):
         raise FCPMCPError(
             ErrorCode.TARGET_NOT_FOUND,
-            f"Motion Templates directory not found: {templates_dir}",
+            "No Motion template folders found: "
+            + ", ".join(str(root.path) for root in roots),
         )
-
-    categories = {}
-    template_records = []
-    for category_dir in templates_dir.iterdir():
-        if not category_dir.is_dir():
-            continue
-        cat_name = category_dir.stem.replace(".localized", "")
-        templates = []
-        for template_dir in category_dir.rglob("*.motn"):
-            templates.append(template_dir.stem)
-            template_records.append(
-                MotionTemplateRecord(
-                    category=cat_name,
-                    name=template_dir.stem,
-                    path=str(template_dir),
-                )
-            )
-        if templates:
-            categories[cat_name] = templates
-
+    templates = library.list_templates(roots)
+    categories: dict[str, list[str]] = {}
+    for template in templates:
+        categories.setdefault(template.category, []).append(template.name)
     return ToolOutcome(
         text=json.dumps(categories, indent=2),
-        structured=MotionTemplateListResult(templates=template_records),
+        structured=MotionTemplateListResult(
+            templates=[_motion_template_record(template) for template in templates]
+        ),
+    )
+
+
+def _motion_template_record(template: Any) -> MotionTemplateRecord:
+    return MotionTemplateRecord(
+        category=template.category,
+        name=template.name,
+        path=str(template.path),
+        extension=template.extension,
+        uid=template.uid,
+        source=template.source,
+        root=template.root,
+        group=list(template.group),
+        collection=template.collection,
+        large_preview=str(template.large_preview) if template.large_preview else None,
+        small_preview=str(template.small_preview) if template.small_preview else None,
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.INSPECT,
+    safety_hints=OFFLINE_READ,
+    result_model=MotionTemplateSearchResult,
+)
+def fcp_search_motion_templates(
+    query: str = "",
+    category: str = "",
+    source: str = "",
+    limit: int = 50,
+) -> ToolOutcome[MotionTemplateSearchResult]:
+    """Search installed Motion templates by name, folder, category, or source.
+
+    Same records as fcp_list_motion_templates (including the FCPXML uid),
+    filtered and capped so results stay small.
+
+    Args:
+        query: Case-insensitive text matched against the name, folders, and uid (all words must match)
+        category: Titles, Effects, Transitions, or Generators (empty = all)
+        source: "user", "built-in", or empty for both
+        limit: Maximum records to return (the total match count is always reported)
+    """
+    from .motion import library
+
+    if category and category not in library.CATEGORY_EXTENSIONS:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            "category must be one of: " + ", ".join(library.CATEGORY_EXTENSIONS),
+        )
+    if source not in {"", "user", "built-in"}:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            'source must be "user", "built-in", or empty',
+        )
+    if isinstance(limit, bool) or limit < 1:
+        raise FCPMCPError(ErrorCode.INVALID_ARGUMENTS, "limit must be a positive integer")
+    words = query.lower().split()
+    matches = [
+        template
+        for template in library.list_templates()
+        if (not category or template.category == category)
+        and (not source or template.source == source)
+        and all(
+            word in " ".join([template.name, *template.group, template.uid]).lower()
+            for word in words
+        )
+    ]
+    shown = matches[:limit]
+    return ToolOutcome(
+        text="\n".join(
+            [f"{len(matches)} templates match; showing {len(shown)}."]
+            + [f"{t.category}: {t.name} — {t.uid}" for t in shown]
+        ),
+        structured=MotionTemplateSearchResult(
+            total=len(matches),
+            truncated=len(matches) > len(shown),
+            templates=[_motion_template_record(template) for template in shown],
+        ),
+    )
+
+
+@TOOLS.tool(
+    tool_class=ToolClass.INSPECT,
+    safety_hints=OFFLINE_READ,
+    result_model=MotionTemplateInspectionResult,
+)
+def fcp_inspect_motion_template(
+    template: str,
+    max_parameters: int = 200,
+) -> ToolOutcome[MotionTemplateInspectionResult]:
+    """Read a Motion template's published parameters (never modifies it).
+
+    Each parameter carries the FCPXML <param key>:
+    "9999/<object id path>/<channel ids>", where 9999 is the template
+    document and the ids come from the template's layers/objects and
+    published channel. key_confidence is "confirmed_pattern" when the path
+    uses only layers, scene nodes and text styles (the form Final Cut stored
+    for Basic Title) and "unverified" when it runs through a filter (e.g. a
+    wrapped FxPlug), behavior, or the document root; check those in Final
+    Cut before relying on them. Pass keys to params_json of
+    fcpxml_add_video_effect, fcpxml_add_connected_title,
+    fcpxml_add_connected_generator, or fcpxml_add_transition_template as
+    {"<key>": {"name": "<name>", "value": "<value>"}}. Also returns text
+    layers (titles), embedded FxPlug plug-ins (name and UUID), and scene
+    size/duration.
+
+    Args:
+        template: Template uid (".../..." or "~/...") or file path inside a Motion template folder
+        max_parameters: Maximum parameters to return (the total is always reported)
+    """
+    from .motion import library, ozml
+
+    if isinstance(max_parameters, bool) or max_parameters < 1:
+        raise FCPMCPError(
+            ErrorCode.INVALID_ARGUMENTS,
+            "max_parameters must be a positive integer",
+        )
+    roots = library.template_roots()
+    resolved = library.resolve_template(template, roots)
+    if resolved is None:
+        raise FCPMCPError(
+            ErrorCode.TARGET_NOT_FOUND,
+            f"Motion template not found inside a template folder: {template}",
+        )
+    root, path = resolved
+    scanned_root = library.TemplateRoot(
+        source=root.source, path=root.path.resolve(), label=root.label
+    )
+    record = next(
+        (
+            candidate
+            for candidate in library.scan_root(scanned_root)
+            if candidate.path == path
+        ),
+        None,
+    )
+    if record is None:
+        raise FCPMCPError(
+            ErrorCode.UNSUPPORTED_CONTRACT,
+            f"File is not a template of its category folder: {path}",
+        )
+    try:
+        inspection = ozml.inspect_template(path, max_parameters=max_parameters)
+    except ozml.TemplateParseError as error:
+        raise FCPMCPError(ErrorCode.VALIDATION_FAILED, str(error)) from error
+    structured = MotionTemplateInspectionResult(
+        template=_motion_template_record(record),
+        ozml_version=inspection.ozml_version,
+        width=inspection.width,
+        height=inspection.height,
+        duration_frames=inspection.duration_frames,
+        frame_rate=inspection.frame_rate,
+        theme=inspection.theme,
+        parameters=[
+            MotionTemplateParameterRecord(
+                name=item.name,
+                key=item.key,
+                published_name=item.published_name,
+                object_id=item.object_id,
+                object_name=item.object_name,
+                channel=item.channel,
+                kind=item.kind,
+                default=item.default,
+                value=item.value,
+                minimum=item.minimum,
+                maximum=item.maximum,
+                options=list(item.options),
+                key_basis=item.key_basis,
+                key_confidence=item.key_confidence,
+            )
+            for item in inspection.parameters
+        ],
+        total_parameters=inspection.total_parameters,
+        unnamed_parameters=inspection.unnamed_parameters,
+        truncated=inspection.truncated,
+        text_layers=[
+            MotionTemplateTextLayerRecord(
+                name=layer.name,
+                object_id=layer.object_id,
+                object_key=layer.object_key,
+                text=layer.text,
+            )
+            for layer in inspection.text_layers
+        ],
+        plugins=[
+            MotionTemplatePluginRecord(
+                object_name=plugin.object_name,
+                plugin_name=plugin.plugin_name,
+                plugin_uuid=plugin.plugin_uuid,
+                plugin_version=plugin.plugin_version,
+            )
+            for plugin in inspection.plugins
+        ],
+    )
+    shown = len(structured.parameters)
+    return ToolOutcome(
+        text=(
+            f"{record.category.removesuffix('s')} "
+            f"'{record.name}' ({record.uid}): {shown} of "
+            f"{inspection.total_parameters} parameters, "
+            f"{len(structured.text_layers)} text layers, "
+            f"{len(structured.plugins)} plug-ins"
+        ),
+        structured=structured,
     )
 
 
@@ -4775,10 +6456,31 @@ def _time_observation(
     result_model=FCPRunningResult,
 )
 def fcp_is_running() -> ToolOutcome[FCPRunningResult]:
-    """Check if Final Cut Pro is currently running."""
+    """Check if Final Cut Pro is currently running.
+
+    The installed edition is found by bundle id; the check reads the app's
+    running state and does not launch it or need Automation permission.
+    """
+    app = automation.find_final_cut_pro()
+    if app is None:
+        return _TextToolOutcome(
+            text=json.dumps({"running": False}),
+            structured=FCPRunningResult(
+                running=False, observation_method="application_running_state"
+            ),
+        )
     try:
         result = subprocess.run(
-            ["osascript", "-e", 'tell application "System Events" to (name of processes) contains "Final Cut Pro"'],
+            [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "return application id (item 1 of argv) is running",
+                "-e",
+                "end run",
+                app.bundle_id,
+            ],
             capture_output=True,
             text=True,
             timeout=5,
@@ -4822,7 +6524,7 @@ def fcp_is_running() -> ToolOutcome[FCPRunningResult]:
         text=text,
         structured=FCPRunningResult(
             running=state == "true",
-            observation_method="system_events_process_list",
+            observation_method="application_running_state",
         ),
     )
 
@@ -5081,7 +6783,8 @@ def fcp_import_xml(fcpxml_path: str) -> ToolOutcome[FCPImportXMLResult]:
     automation.require_live_control(CONFIG)
     path = _resolve_input(fcpxml_path, suffixes={".fcpxml"})
     try:
-        subprocess.run(["open", "-a", "Final Cut Pro", str(path)], check=True, timeout=10)
+        app = automation.final_cut_app()
+        subprocess.run(["open", "-b", app.bundle_id, str(path)], check=True, timeout=10)
         text = f"Importing FCPXML: {path}"
         return _TextToolOutcome(
             text=text,

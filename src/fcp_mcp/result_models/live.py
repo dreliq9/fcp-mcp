@@ -61,7 +61,7 @@ class StrictFrozenModel(BaseModel):
 class FCPRunningResult(StrictFrozenModel):
     schema_version: Literal["1"] = "1"
     running: bool
-    observation_method: Literal["system_events_process_list"]
+    observation_method: Literal["system_events_process_list", "application_running_state"]
 
 
 class LibraryRecord(StrictFrozenModel):
