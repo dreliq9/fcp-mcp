@@ -27,7 +27,7 @@ class RationalTime:
             object.__setattr__(self, "denominator", -self.denominator)
 
     @classmethod
-    def from_fcpxml(cls, value: str) -> RationalTime:
+    def from_fcpxml(cls, value: str | None) -> RationalTime:
         """Parse FCPXML time string like '86400/24000s' or '0s'."""
         if value is None:
             return cls(0, 1)

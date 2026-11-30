@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +25,7 @@ class DiffResult:
     """Result of comparing two FCPXML documents."""
     project_a: str = ""
     project_b: str = ""
-    changes: list[ClipChange] = field(default_factory=list)
+    changes: list[ClipChange] = dataclass_field(default_factory=list)
     clips_added: int = 0
     clips_removed: int = 0
     clips_moved: int = 0
